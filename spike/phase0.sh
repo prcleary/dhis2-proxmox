@@ -115,7 +115,7 @@ load_config() {
   DISK_GB=${DISK_GB:-80}
   IP_CIDR=${IP_CIDR:-}
   GATEWAY=${GATEWAY:-}
-  DNS=${DNS:-1.1.1.1 8.8.8.8}
+  DNS=${DNS:-}
   SEARCH_DOMAIN=${SEARCH_DOMAIN:-}
   LAN_CIDR=${LAN_CIDR:-}
   SSH_PUBKEYS_FILE=${SSH_PUBKEYS_FILE:-/root/.ssh/authorized_keys}
@@ -146,6 +146,9 @@ load_config() {
   if [[ -z $LAN_CIDR ]] && valid_cidr "$IP_CIDR"; then
     LAN_CIDR=$(cidr_network "$IP_CIDR")
   fi
+  # Empty DNS means this host's resolvers, as Proxmox itself does for cloud-init
+  VM_DNS=${DNS:-$(host_dns)}
+  VM_DNS=${VM_DNS:-$GATEWAY}
   IP=${IP_CIDR%/*}
   CLONE_IP=${CLONE_IP_CIDR%/*}
   CLONE2_IP=${CLONE2_IP_CIDR%/*}
@@ -199,6 +202,47 @@ in_cidr() {
   a=$(ip_to_int "$1")
   b=$(ip_to_int "${2%/*}")
   (((a & mask) == (b & mask)))
+}
+
+# This host's IPv4 resolvers, leaving out loopback stubs a VM could not use
+host_dns() {
+  awk '$1 == "nameserver" && $2 ~ /^[0-9.]+$/ && $2 !~ /^127\./ {print $2}' /etc/resolv.conf 2>/dev/null |
+    paste -sd ' ' - || true
+}
+
+host_gateway() { ip -4 route show default 2>/dev/null | awk '{print $3; exit}' || true; }
+
+# Whether this host has an address on the given network (so it shares the VM's LAN)
+host_in_network() {
+  local a
+  for a in $(ip -4 -o addr show 2>/dev/null | awk '{print $4}'); do
+    if in_cidr "${a%/*}" "$1"; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+neighbour_known() {
+  local n
+  n=$(ip neigh show "$1" 2>/dev/null || true)
+  [[ $n == *lladdr* ]]
+}
+
+# dns_answers <server>: does it answer an A query from this host? (Perl ships with Proxmox VE)
+dns_answers() {
+  perl -MIO::Socket::INET -e '
+    my $s = IO::Socket::INET->new(PeerAddr => "$ARGV[0]:53", Proto => "udp") or exit 2;
+    my $name = join("", map { chr(length($_)) . $_ } split(/\./, "archive.ubuntu.com")) . "\0";
+    $s->send(pack("n6", 0x2B2B, 0x0100, 1, 0, 0, 0) . $name . pack("n2", 1, 1)) or exit 2;
+    my $in = "";
+    vec($in, fileno($s), 1) = 1;
+    select(my $ready = $in, undef, undef, 3) or exit 1;
+    my $reply = "";
+    $s->recv($reply, 512);
+    my (undef, $flags, undef, $answers) = unpack("n4", $reply);
+    exit((length($reply) > 12 && ($flags & 0xF) == 0 && $answers > 0) ? 0 : 1);
+  ' "$1" 2>/dev/null
 }
 
 now() { date +%s; }
@@ -586,7 +630,7 @@ require_main() {
 
 cmd_preflight() {
   say "Preflight checks"
-  local problems=0 pve t st entry id ip name owner dups src probe_ip=""
+  local problems=0 pve t st entry id ip name owner dups src host_gw probe_ip=""
   if [[ $PROBE_IP_CIDR != dhcp ]]; then
     probe_ip=${PROBE_IP_CIDR%/*}
   fi
@@ -625,6 +669,41 @@ cmd_preflight() {
       fail "This host reaches ${IP} from ${src}, outside LAN_CIDR ${LAN_CIDR}, so the psql tests from here would be refused. Widen LAN_CIDR to include ${src}."
       problems=$((problems + 1))
     fi
+  fi
+
+  # The VMs get GATEWAY and these DNS servers through cloud-init, so check them from here first.
+  if valid_ip "$GATEWAY" && valid_cidr "$IP_CIDR"; then
+    host_gw=$(host_gateway)
+    if ip_answers "$GATEWAY" || neighbour_known "$GATEWAY"; then
+      if [[ -n $host_gw && $host_gw != "$GATEWAY" ]] && in_cidr "$host_gw" "$(cidr_network "$IP_CIDR")"; then
+        warn "GATEWAY is ${GATEWAY}, but this host uses ${host_gw} as its gateway on that network"
+      fi
+    elif host_in_network "$(cidr_network "$IP_CIDR")"; then
+      if [[ -n $host_gw ]]; then
+        fail "GATEWAY ${GATEWAY} does not answer on the VMs' network (this host's default gateway is ${host_gw})"
+      else
+        fail "GATEWAY ${GATEWAY} does not answer on the VMs' network"
+      fi
+      problems=$((problems + 1))
+    else
+      warn "GATEWAY ${GATEWAY} does not answer from this host (this host has no address on the VMs' network, so it may just be unreachable from here)"
+    fi
+  fi
+  for t in $VM_DNS; do
+    if ! valid_ip "$t"; then
+      fail "DNS entry '${t}' is not an IPv4 address"
+      problems=$((problems + 1))
+    elif dns_answers "$t"; then
+      ok "DNS server ${t} answers"
+    else
+      fail "DNS server ${t} does not answer from this host. Change DNS in phase0.env, or leave it empty to use this host's DNS ($(host_dns))."
+      problems=$((problems + 1))
+    fi
+  done
+  if [[ -n $DNS ]]; then
+    record env "VM network" INFO "gateway ${GATEWAY}, DNS ${VM_DNS}" "DNS from phase0.env"
+  else
+    record env "VM network" INFO "gateway ${GATEWAY}, DNS ${VM_DNS}" "DNS from this host"
   fi
   for entry in "CLONE_IP_CIDR=${CLONE_IP_CIDR}" "CLONE2_IP_CIDR=${CLONE2_IP_CIDR}"; do
     if ! valid_cidr "${entry#*=}"; then
@@ -741,6 +820,65 @@ fetch_image() {
   record 0.1 "cloud image" INFO "Ubuntu 24.04 ${serial:-(build unknown)}" "sha256 ${want:0:16}"
 }
 
+# Applies the address, gateway and DNS in phase0.env to an existing VM and
+# restarts it if they changed. A new cloud-init instance ID follows from the
+# new settings, so cloud-init configures the network again at boot.
+sync_vm_network() {
+  local cfg want changed=no
+  cfg=$(vm_config "$VMID")
+  want="ip=${IP_CIDR},gw=${GATEWAY}"
+  if [[ $(sed -n 's/^ipconfig0: //p' <<<"$cfg") != "$want" ]]; then
+    qm set "$VMID" --ipconfig0 "$want" >/dev/null
+    changed=yes
+  fi
+  if [[ $(sed -n 's/^nameserver: //p' <<<"$cfg") != "$VM_DNS" ]]; then
+    qm set "$VMID" --nameserver "$VM_DNS" >/dev/null
+    changed=yes
+  fi
+  [[ $changed == yes ]] || return 0
+  info "Applying the network settings from phase0.env to VM ${VMID} and restarting it"
+  qm cloudinit update "$VMID" >/dev/null 2>&1 || true
+  if vm_running "$VMID"; then
+    if ! qm reboot "$VMID" --timeout 120 >/dev/null 2>&1; then
+      qm stop "$VMID" >/dev/null 2>&1 || true
+      qm start "$VMID" >/dev/null
+    fi
+  fi
+  record 0.1 "network settings re-applied" INFO "${want}, DNS ${VM_DNS}"
+}
+
+# check_vm_network: stop with advice if the VM cannot resolve names, naming
+# whether the gateway, the internet or the DNS servers are the problem
+check_vm_network() {
+  local out gw servers ns advice
+  local -a dead=()
+  out=$(vh "$IP" netcheck)
+  gw=$(kv_get gateway "$out")
+  servers=$(kv_get dns_servers "$out")
+  record 0.1 "VM network" INFO \
+    "gateway ${gw} (ping $(kv_get gateway_ping "$out")), internet ping $(kv_get internet_ping "$out"), HTTPS $(kv_get internet_tcp "$out")" \
+    "DNS ${servers}, names resolve: $(kv_get resolve "$out")"
+  if [[ $(kv_get resolve "$out") == yes ]]; then
+    return 0
+  fi
+  for ns in $servers; do
+    if [[ $(kv_get "dns_${ns//./_}" "$out") != yes ]]; then
+      dead+=("$ns")
+    fi
+  done
+  if [[ $(kv_get internet_ping "$out") != yes && $(kv_get internet_tcp "$out") != yes ]]; then
+    if [[ $(kv_get gateway_ping "$out") != yes ]]; then
+      advice="The VM cannot reach its gateway ${gw}. Check GATEWAY in phase0.env (this host's default gateway is $(host_gateway))."
+    else
+      advice="The VM reaches its gateway ${gw} but not the internet. Check your router or firewall for ${IP}."
+    fi
+  else
+    advice="The VM reaches the internet, but its DNS servers (${dead[*]:-$servers}) do not answer it. Set DNS in phase0.env to resolvers your LAN allows, such as your router, or leave DNS empty to use this host's ($(host_dns))."
+  fi
+  record 0.1 "VM resolves names" FAIL "no" "$advice"
+  die "$advice Then run './phase0.sh all' again: it applies the new settings to VM ${VMID} and carries on."
+}
+
 cmd_create() {
   say "0.1 Create the VM from the Ubuntu 24.04 cloud image"
   ensure_key
@@ -749,6 +887,7 @@ cmd_create() {
   if vm_exists "$VMID"; then
     vm_is_ours "$VMID" || die "VMID ${VMID} is in use by another guest."
     ok "VM ${VMID} exists from an earlier run"
+    sync_vm_network
     if ! vm_running "$VMID"; then
       qm start "$VMID" >/dev/null
     fi
@@ -768,7 +907,7 @@ cmd_create() {
       --scsi0 "${STORAGE}:0,import-from=${IMG},discard=on,ssd=1,iothread=1${fmt}"
       --ide2 "${STORAGE}:cloudinit" --boot order=scsi0
       --ciuser root --sshkeys "$SSHKEYS" --ciupgrade 0
-      --ipconfig0 "ip=${IP_CIDR},gw=${GATEWAY}" --nameserver "$DNS"
+      --ipconfig0 "ip=${IP_CIDR},gw=${GATEWAY}" --nameserver "$VM_DNS"
     )
     if [[ -n $SEARCH_DOMAIN ]]; then
       args+=(--searchdomain "$SEARCH_DOMAIN")
@@ -790,12 +929,18 @@ cmd_create() {
   if [[ $fresh == yes ]]; then
     record 0.1 "boot to SSH" PASS "$(dur $(($(now) - t_boot)))"
   fi
-  info "Waiting for cloud-init, then installing the guest agent"
-  vssh "$IP" 'cloud-init status --wait >/dev/null 2>&1 || true
+  push_helpers "$IP"
+  info "Waiting for cloud-init, then checking the VM's network"
+  check_vm_network
+  info "Installing the guest agent"
+  if ! vssh "$IP" 'set -e
     export DEBIAN_FRONTEND=noninteractive
     apt-get -o DPkg::Lock::Timeout=600 -yq update >/dev/null
     apt-get -o DPkg::Lock::Timeout=600 -yq install qemu-guest-agent >/dev/null
-    systemctl start qemu-guest-agent'
+    systemctl start qemu-guest-agent'; then
+    record 0.1 "guest agent installed" FAIL "apt-get or systemctl failed in the VM"
+    die "Could not install qemu-guest-agent in the VM; see the output above."
+  fi
   if [[ $fresh == yes ]]; then
     record 0.1 "cloud-init done and guest agent installed" PASS "$(dur $(($(now) - t_boot))) after start"
   fi
@@ -804,7 +949,6 @@ cmd_create() {
   else
     record 0.1 "guest agent answers" FAIL "no answer to qm guest cmd ping"
   fi
-  push_helpers "$IP"
   facts=$(vh "$IP" facts)
   printf '%s\n' "$facts" >"$STATE/facts-main-created.txt"
   record 0.1 "guest OS" INFO "$(kv_get os "$facts"), kernel $(kv_get kernel "$facts")" "root disk $(kv_get disk_root "$facts")"
@@ -1758,7 +1902,7 @@ cmd_engine_probe() {
     destroy_vm "$PROBE_VMID" quiet
   fi
   rm -f "$STATE/probe-result.env"
-  run=("${base[@]}" CLOUDINIT_SSH_KEYS="$SSHKEYS" CLOUDINIT_KEY_ONLY=yes CLOUDINIT_DNS="$DNS")
+  run=("${base[@]}" CLOUDINIT_SSH_KEYS="$SSHKEYS" CLOUDINIT_KEY_ONLY=yes CLOUDINIT_DNS="$VM_DNS")
   t0=$(now)
   rc=0
   if [[ $mode == unattended ]]; then

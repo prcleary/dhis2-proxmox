@@ -52,6 +52,7 @@ Usage: dhis2-spike-vm.sh <command> [arguments]   (as root, inside the DHIS2 VM)
 
 Facts
   facts                                  key=value facts about this VM
+  netcheck                               gateway, internet and DNS reachability
   upstream-clean                         changes in the dhis2-server-tools checkout
   inventory-show                         inventory diff against hosts.template, plus host_vars
   dhis-conf <instance>                   server.base.url and server.https from dhis.conf
@@ -277,6 +278,65 @@ cmd_dhis_conf() {
   local inst=$1
   kv base_url "$(lxc exec "$inst" -- sed -n 's/^server\.base\.url *= *//p' /opt/dhis2/dhis.conf | head -n 1 || true)"
   kv https "$(lxc exec "$inst" -- sed -n 's/^server\.https *= *//p' /opt/dhis2/dhis.conf | head -n 1 || true)"
+}
+
+# dns_query <server>: does the server answer an A query for a well-known name?
+dns_query() {
+  python3 - "$1" 2>/dev/null <<'PY'
+import socket, struct, sys
+name = b"".join(bytes([len(p)]) + p.encode() for p in "archive.ubuntu.com".split("."))
+query = struct.pack(">6H", 0x2B2B, 0x0100, 1, 0, 0, 0) + name + b"\0" + struct.pack(">2H", 1, 1)
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.settimeout(3)
+try:
+    s.sendto(query, (sys.argv[1], 53))
+    reply = s.recv(512)
+except OSError:
+    sys.exit(1)
+flags, answers = struct.unpack(">H", reply[2:4])[0], struct.unpack(">H", reply[6:8])[0]
+sys.exit(0 if len(reply) > 12 and flags & 0xF == 0 and answers > 0 else 1)
+PY
+}
+
+# Can this VM reach its gateway, the internet and its DNS servers? Runs before
+# anything needs the network, so a wrong gateway or DNS server is named.
+cmd_netcheck() {
+  local gw dns ns
+  wait_cloud_init
+  gw=$(ip -4 route show default 2>/dev/null | awk '{print $3; exit}' || true)
+  kv gateway "${gw:-none}"
+  if [[ -n $gw ]] && ping -c 2 -W 2 "$gw" >/dev/null 2>&1; then
+    kv gateway_ping yes
+  else
+    kv gateway_ping no
+  fi
+  if ping -c 2 -W 2 1.1.1.1 >/dev/null 2>&1; then
+    kv internet_ping yes
+  else
+    kv internet_ping no
+  fi
+  if timeout 5 bash -c 'exec 3<>/dev/tcp/1.1.1.1/443' 2>/dev/null; then
+    kv internet_tcp yes
+  else
+    kv internet_tcp no
+  fi
+  dns=$(resolvectl dns 2>/dev/null | grep -oE '([0-9]{1,3}\.){3}[0-9]{1,3}' | sort -u | paste -sd ' ' - || true)
+  if [[ -z $dns ]]; then
+    dns=$(awk '$1 == "nameserver" {print $2}' /run/systemd/resolve/resolv.conf 2>/dev/null | paste -sd ' ' - || true)
+  fi
+  kv dns_servers "${dns:-none}"
+  for ns in $dns; do
+    if dns_query "$ns"; then
+      kv "dns_${ns//./_}" yes
+    else
+      kv "dns_${ns//./_}" no
+    fi
+  done
+  if getent ahostsv4 archive.ubuntu.com >/dev/null 2>&1; then
+    kv resolve yes
+  else
+    kv resolve no
+  fi
 }
 
 # --- Toolkit and inventory ----------------------------------------------------------
@@ -1168,6 +1228,7 @@ main() {
   case $cmd in
     help | -h | --help) usage ;;
     facts) cmd_facts ;;
+    netcheck) cmd_netcheck ;;
     upstream-clean) cmd_upstream_clean ;;
     inventory-show) cmd_inventory_show ;;
     dhis-conf) cmd_dhis_conf "$@" ;;

@@ -60,6 +60,8 @@ nano phase0.env            # VMIDs, storage, bridge, addresses, gateway
 
 Each command can be run on its own and again later. Results accumulate in `/root/dhis2-spike/results.tsv`. If your session drops, jobs inside the VM keep running, and running the same command again re-attaches to them. `./phase0.sh status` shows what's done.
 
+Leave `DNS` empty to give the VMs this host's DNS servers. Preflight checks the gateway and DNS servers from the host, and `create` checks them again from inside the VM. If the VM can't resolve names, `create` says whether the gateway, the internet connection or the DNS servers are at fault. Fix `phase0.env` and run the same command again: it applies the new settings to the existing VM and carries on.
+
 | Command | Task | What it does | Rough time |
 |---|---|---|---|
 | `create` | 0.1 | Downloads and verifies the Ubuntu 24.04 image, then creates the VM with q35, OVMF, host CPU, 4 vCPU, 12 GB and 80 GB, a static IP and `--ciupgrade 0`. It then installs the guest agent. | 5 to 10 min |

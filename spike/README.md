@@ -1,0 +1,111 @@
+# Phase 0 spike kit
+
+This kit carries out Phase 0 of [PLAN.md](../PLAN.md#phase-0-prove-the-appliance-vm-on-pve-93-3-to-4-days) on your Proxmox VE host. It does the following:
+
+1. Builds the appliance VM by hand.
+2. Runs dhis2-server-tools `deploy.sh` unmodified.
+3. Measures everything the plan needs measuring.
+4. Writes a report for the go/no-go decision.
+
+It's prototype code. Whatever Phase 0 proves becomes `vm/dhis2-vm.sh`, `dhis2-stack` and `dhis2-lab` in later phases.
+
+| File | Runs on | What it does |
+|---|---|---|
+| `phase0.sh` | Proxmox host, as root | One command per Phase 0 task. It records results and writes the report. |
+| `phase0.env.example` | | The settings to copy to `phase0.env` |
+| `vm/dhis2-spike-vm.sh` | Inside the VM | Helper that `phase0.sh` copies in and calls over SSH |
+| `vm/dhis2-reidentify.sh` | Inside the VM, at every boot | Prototype of clone re-identification ([PLAN.md §5.2](../PLAN.md#52-creating-environments)) |
+| `engine-probe-vm.sh` | Proxmox host | A minimal community-scripts style VM script for task 0.8 |
+
+## What you need
+
+- **Proxmox VE 9.x** and a root shell on the host. Use the web shell, `tmux` or `screen`, because some steps take a while.
+- **Internet access** from the host and the VMs. They reach Ubuntu's cloud images, GitHub, Launchpad (Ansible), the LXD image server, `releases.dhis2.org`, `databases.dhis2.org` and Cloudflare.
+- **Free static addresses** on your LAN, outside your DHCP range:
+  - one for the main VM
+  - two for clones
+  - optionally one for the engine probe, which uses DHCP by default
+- **RAM.** The main VM needs 12 GB. During `clone-test` a second 12 GB VM runs alongside it. With less RAM, add `--stop-main` to shut the main VM down during that step.
+- **Disk.** Expect about 40 GB on thin storage for the main VM at its peak (the demo database, a baseline copy of it, analytics tables and, briefly, a RAM snapshot). Each full clone adds about 30 GB while it exists.
+- **Optional:**
+  - a storage without snapshot support (`STORAGE_NOSNAP`), to test a full clone and a database baseline there
+  - a Cloudflare named tunnel's token and hostname, for the named-tunnel test
+
+## Get the kit onto the host
+
+Push this repository to GitHub, then on the Proxmox host:
+
+```bash
+curl -fsSL https://github.com/<you>/dhis2-proxmox/archive/refs/heads/main.tar.gz | tar -xz -C /root
+cd /root/dhis2-proxmox-main/spike
+chmod +x phase0.sh
+```
+
+Use `git clone` instead if you've installed git on the host. If you copy the folder with `scp` instead, make sure the scripts keep LF line endings. They do in this repository, and `.gitattributes` keeps them that way.
+
+Commits from Windows don't record that a file is executable. To avoid the `chmod`, run this once before you commit:
+
+```bash
+git update-index --add --chmod=+x spike/phase0.sh spike/engine-probe-vm.sh spike/vm/dhis2-spike-vm.sh spike/vm/dhis2-reidentify.sh
+```
+
+## Configure and run
+
+```bash
+cp phase0.env.example phase0.env
+nano phase0.env            # VMIDs, storage, bridge, addresses, gateway
+./phase0.sh preflight      # checks only; fix anything it reports
+./phase0.sh all            # or run the steps one by one, as below
+```
+
+Each command can be run on its own and again later. Results accumulate in `/root/dhis2-spike/results.tsv`. If your session drops, jobs inside the VM keep running, and running the same command again re-attaches to them. `./phase0.sh status` shows what's done.
+
+| Command | Task | What it does | Rough time |
+|---|---|---|---|
+| `create` | 0.1 | Downloads and verifies the Ubuntu 24.04 image, then creates the VM with q35, OVMF, host CPU, 4 vCPU, 12 GB and 80 GB, a static IP and `--ciupgrade 0`. It then installs the guest agent. | 5 to 10 min |
+| `deploy` | 0.1 | Enables ufw, checks out the toolkit tag and writes the inventory and memory settings. It then runs `deploy.sh` unmodified and records per-role timings. | 25 to 45 min |
+| `check` | 0.2 | Checks the login page, API, Glowroot and Munin from the LAN, and that PostgreSQL is closed by default | 1 min |
+| `redeploy` | 0.2 | Runs `deploy.sh` again to check idempotence | 10 to 15 min |
+| `db-access` | 0.3 | Opens PostgreSQL to the LAN for the `integration` role, then runs `psql` checks. It compares two ways of forwarding the port, then reruns `deploy.sh` to check access survives. | 15 to 20 min |
+| `seed` | 0.4 | Restores the Sierra Leone demo database with `dhis2-restoredb` and identifies the `.filestore` format. It then installs the file store and times an analytics run. | 30 to 60 min |
+| `reset-test` | 0.5 | Snapshot resets with and without RAM, a guest clock check and a database baseline reset | 15 to 25 min |
+| `clone-test` | 0.6 | Makes a full copy of the VM (like Proxmox's Clone), seals it and converts it to a template. It then makes a linked clone, a full clone on storage without snapshots, and a clone from a snapshot. | 30 to 60 min |
+| `tunnel-test` | 0.7 | Runs a `cloudflared` quick tunnel in the VM, with `server_base_url` set and cleared, plus the named tunnel if configured | 25 to 40 min |
+| `engine-probe` | 0.8 | Runs `engine-probe-vm.sh` unattended. It also tests the version gate with simulated 9.99 and 10.0 releases. | 5 to 10 min |
+| `add-instance` | 0.2 | Adds a 2.41 instance next to 2.43. It runs last because it needs the most RAM. | 20 to 30 min |
+| `report` / `bundle` | | Writes `report.md`, or packs the report, results and logs into a `.tar.gz` | |
+
+Other commands:
+
+- `./phase0.sh engine-probe interactive` lets you try the engine's wizard yourself, including the Advanced size prompts.
+- `./phase0.sh clone-test <part>` repeats one part: `full-copy`, `template`, `linked`, `nosnap` or `from-snapshot`.
+- `./phase0.sh ssh [main|clone|clone2]` opens a shell in a VM.
+- In the VM, job logs are in `/var/log/dhis2-spike/`.
+
+## What it changes
+
+- **VMs.** It only creates, changes or destroys VMs it tags `dhis2-spike` or `dhis2-probe`, at the VMIDs in `phase0.env`.
+- **Host packages.** It installs `jq` if it's missing. It installs `postgresql-client` for the `psql` tests, after asking. The engine probe, like any community-scripts VM script, installs `libguestfs-tools` if it's missing.
+- **Host files.** It writes only to `SPIKE_HOME` (default `/root/dhis2-spike`): state, logs, the image cache, its SSH key and the database password. The engine probe also uses the engine's usual image cache in `/var/lib/vz/template/cache`.
+- **Inside the VM.** It never edits files tracked by dhis2-server-tools; the report confirms this. It writes:
+  - the inventory and `host_vars` files
+  - its own marked blocks in `/etc/ufw/before.rules` and `pg_hba.conf`
+  - ufw rules with `dhis2-stack:` comments
+  - files under `/etc/dhis2-stack`, `/var/lib/dhis2-stack` and `/var/lib/dhis2-spike`
+
+## Send back
+
+```bash
+./phase0.sh bundle
+```
+
+This creates `/root/dhis2-spike/phase0-bundle-<date>.tar.gz` with the report, results and logs. It leaves out the `secrets` folder, which holds the SSH key and the database password. Have a quick look through it before sharing. `report.md` on its own is enough for a first read.
+
+## Clean up
+
+```bash
+./phase0.sh cleanup        # destroys the spike VMs and times the teardown; asks first
+rm -rf /root/dhis2-spike   # removes results, logs, the image cache and the kit's key
+```
+
+If you created a Cloudflare tunnel for the test, delete it and its DNS record in Cloudflare.

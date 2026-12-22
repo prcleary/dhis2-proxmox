@@ -25,6 +25,8 @@ STOP_MAIN=no
 PURGE_CACHE=no
 KEEP_TUNNEL=no
 JOB_SECONDS=0
+# no when run_job only replayed the log of a job that finished in an earlier session
+JOB_FRESH=yes
 WAIT_SECONDS=0
 API_VERSION=""
 
@@ -212,6 +214,11 @@ host_dns() {
 
 host_gateway() { ip -4 route show default 2>/dev/null | awk '{print $3; exit}' || true; }
 
+# The address this host uses to reach another, which is what that VM sees
+host_src_ip() {
+  ip -4 route get "$1" 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "src") {print $(i + 1); exit}}' || true
+}
+
 # Whether this host has an address on the given network (so it shares the VM's LAN)
 host_in_network() {
   local a
@@ -396,6 +403,7 @@ job_follow() {
 run_job() {
   local ip=$1 job=$2 st
   shift 2
+  JOB_FRESH=yes
   st=$(vh "$ip" status "$job" 2>/dev/null || echo missing)
   case $st in
     running) info "Job ${job} is still running in the VM; following it" ;;
@@ -403,6 +411,7 @@ run_job() {
       if [[ $FORCE == yes ]]; then
         vh "$ip" "$@"
       else
+        JOB_FRESH=no
         info "Job ${job} finished earlier; showing the end of its log (use --force to run it again)"
       fi
       ;;
@@ -664,7 +673,7 @@ cmd_preflight() {
     fail "LAN_CIDR is not a network such as 192.168.1.0/24 ('${LAN_CIDR}')"
     problems=$((problems + 1))
   elif valid_ip "$IP"; then
-    src=$(ip -4 route get "$IP" 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "src") {print $(i + 1); exit}}' || true)
+    src=$(host_src_ip "$IP")
     if [[ -n $src ]] && ! in_cidr "$src" "$LAN_CIDR"; then
       fail "This host reaches ${IP} from ${src}, outside LAN_CIDR ${LAN_CIDR}, so the psql tests from here would be refused. Widen LAN_CIDR to include ${src}."
       problems=$((problems + 1))
@@ -986,14 +995,39 @@ upstream_check() {
   fi
 }
 
+# wait_dhis2 <task> <label>: upstream restarts Tomcat without waiting for
+# DHIS2, so wait until the API answers. The time is recorded only when the
+# deploy.sh run happened in this session.
+wait_dhis2() {
+  local task=$1 label=$2
+  info "Waiting for DHIS2 to answer"
+  if ! wait_api "$IP" "$INSTANCE" 1800; then
+    record "$task" "$label" FAIL "not answering after $(dur "$WAIT_SECONDS")"
+    return 1
+  fi
+  if [[ $JOB_FRESH == yes ]]; then
+    record "$task" "$label" PASS "$(dur "$WAIT_SECONDS") after deploy.sh ended" "DHIS2 ${API_VERSION}"
+  fi
+  return 0
+}
+
 cmd_deploy() {
   say "0.1 Deploy DHIS2 with dhis2-server-tools ${TOOLKIT_REF}, unmodified"
   require_main
-  local out t0
+  local out t0 t_build admin_ip ms
+  admin_ip=$(host_src_ip "$IP")
+  t_build=$(now)
   t0=$(now)
-  out=$(vh "$IP" prepare "$TOOLKIT_REF" "$DHIS2_VERSION" "$TIMEZONE")
+  out=$(vh "$IP" prepare "$TOOLKIT_REF" "$DHIS2_VERSION" "$TIMEZONE" "$admin_ip")
   record 0.1 "toolkit checked out and inventory written" PASS "$(dur $(($(now) - t0)))" \
     "${TOOLKIT_REF} ($(kv_get toolkit_commit "$out" | cut -c1-12)), DHIS2 ${DHIS2_VERSION}, ${TIMEZONE}"
+  if [[ $(kv_get ssh_exempt "$out") -gt 0 ]]; then
+    record 0.1 "SSH from this host exempt from ufw's rate limit" INFO "$admin_ip" \
+      "'ufw limit 22/tcp' refuses a sixth new connection within 30 s, so host tools need this rule or fewer connections"
+  else
+    record 0.1 "SSH from this host exempt from ufw's rate limit" WARN "no rule" \
+      "could not tell which address this host uses towards ${IP}; bursts of SSH connections may be refused"
+  fi
   out=$(vh "$IP" mem "$MEMORY_MB" "$INSTANCE")
   record 0.1 "memory settings" INFO \
     "heap $(kv_get heap "$out"), shared_buffers $(kv_get shared_buffers "$out"), effective_cache_size $(kv_get effective_cache_size "$out")" \
@@ -1001,6 +1035,19 @@ cmd_deploy() {
   vh "$IP" inventory-show >"$STATE/inventory-deploy-1.txt" 2>&1 || true
   deploy_job deploy-1 0.1 "first deploy.sh run" ||
     die "deploy.sh failed. See the log above, or /var/log/dhis2-spike/deploy-1.log in the VM. Run './phase0.sh deploy --force' to try again."
+  wait_dhis2 0.1 "DHIS2 ready after the first deploy.sh run" ||
+    die "DHIS2 did not start. Run './phase0.sh ssh', then 'lxc exec ${INSTANCE} -- journalctl -u tomcat10' to see why."
+  if [[ $JOB_FRESH == yes ]]; then
+    record 0.1 "fresh build: toolkit checkout to DHIS2 ready" INFO "$(dur $(($(now) - t_build)))" \
+      "plus the create step for the whole build"
+  fi
+  out=$(vh "$IP" startup "$INSTANCE" || true)
+  ms=$(kv_get startup_ms "$out")
+  if [[ $ms =~ ^[0-9]+$ ]]; then
+    record 0.1 "DHIS2 start-up time (Tomcat log)" INFO "$(dur $((ms / 1000)))" "Server startup in ${ms} ms"
+  else
+    record 0.1 "DHIS2 start-up time (Tomcat log)" INFO "unknown" "no 'Server startup in' line found"
+  fi
   out=$(vh "$IP" reidentify-install)
   record 0.1 "re-identification boot unit installed" INFO "$(kv_get reidentify "$out" | cut -c1-240)"
   upstream_check 0.1
@@ -1052,6 +1099,9 @@ cmd_check() {
   say "0.2 Check DHIS2 from the LAN"
   require_main
   local cert
+  if ! wait_api "$IP" "$INSTANCE" 1800; then
+    warn "DHIS2 is not answering on ${IP} after $(dur "$WAIT_SECONDS"); checking anyway"
+  fi
   lan_checks "$IP" 0.2
   cert=$(echo | timeout 15 openssl s_client -connect "${IP}:443" 2>/dev/null |
     openssl x509 -noout -subject -enddate 2>/dev/null | paste -sd ' ' - || true)
@@ -1075,6 +1125,7 @@ cmd_redeploy() {
   recap=$(vh "$IP" recap deploy-2)
   record 0.2 "changes reported by the second run" INFO "changed=$(kv_get recap_changed "$recap")" \
     "$(kv_get recap_changed_by_host "$recap")"
+  wait_dhis2 0.2 "DHIS2 ready after the second deploy.sh run" || true
   lan_checks "$IP" 0.2
   mark_done redeploy
 }
@@ -1736,7 +1787,7 @@ cmd_tunnel_test() {
   else
     record 0.7 "server.base.url written while fqdn is empty" FAIL "'$(kv_get base_url "$conf")'"
   fi
-  wait_api "$IP" "$INSTANCE" 900 || true
+  wait_dhis2 0.7 "DHIS2 ready after setting server_base_url" || true
   if [[ -n $(api_version "$IP") ]]; then
     record 0.7 "LAN API by IP still works" PASS "$IP"
   else
@@ -1762,6 +1813,8 @@ cmd_tunnel_test() {
     record 0.7 "server.base.url removed again" FAIL "$(kv_get base_url "$conf")"
   fi
   vh "$IP" tunnel-quick-stop >/dev/null 2>&1 || true
+  # Clearing the URL restarts Tomcat; later steps expect DHIS2 to answer.
+  wait_dhis2 0.7 "DHIS2 ready after clearing server_base_url" || true
 
   if [[ -n $CF_TUNNEL_TOKEN && -n $CF_PUBLIC_HOSTNAME ]]; then
     named_tunnel_test

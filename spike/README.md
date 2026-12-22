@@ -65,9 +65,9 @@ Leave `DNS` empty to give the VMs this host's DNS servers. Preflight checks the 
 | Command | Task | What it does | Rough time |
 |---|---|---|---|
 | `create` | 0.1 | Downloads and verifies the Ubuntu 24.04 image, then creates the VM with q35, OVMF, host CPU, 4 vCPU, 12 GB and 80 GB, a static IP and `--ciupgrade 0`. It then installs the guest agent. | 5 to 10 min |
-| `deploy` | 0.1 | Enables ufw, checks out the toolkit tag and writes the inventory and memory settings. It then runs `deploy.sh` unmodified and records per-role timings. | 25 to 45 min |
+| `deploy` | 0.1 | Enables ufw, checks out the toolkit tag and writes the inventory and memory settings. It then runs `deploy.sh` unmodified, records per-role timings and waits for DHIS2 to answer. | 15 to 25 min |
 | `check` | 0.2 | Checks the login page, API, Glowroot and Munin from the LAN, and that PostgreSQL is closed by default | 1 min |
-| `redeploy` | 0.2 | Runs `deploy.sh` again to check idempotence | 10 to 15 min |
+| `redeploy` | 0.2 | Runs `deploy.sh` again to check idempotence | 5 to 10 min |
 | `db-access` | 0.3 | Opens PostgreSQL to the LAN for the `integration` role, then runs `psql` checks. It compares two ways of forwarding the port, then reruns `deploy.sh` to check access survives. | 15 to 20 min |
 | `seed` | 0.4 | Restores the Sierra Leone demo database with `dhis2-restoredb` and identifies the `.filestore` format. It then installs the file store and times an analytics run. | 30 to 60 min |
 | `reset-test` | 0.5 | Snapshot resets with and without RAM, a guest clock check and a database baseline reset | 15 to 25 min |
@@ -92,7 +92,7 @@ Other commands:
 - **Inside the VM.** It never edits files tracked by dhis2-server-tools; the report confirms this. It writes:
   - the inventory and `host_vars` files
   - its own marked blocks in `/etc/ufw/before.rules` and `pg_hba.conf`
-  - ufw rules with `dhis2-stack:` comments
+  - ufw rules with `dhis2-stack:` comments. One lets this Proxmox host reach SSH without upstream's recommended rate limit (`ufw limit 22/tcp`), which refuses a sixth new connection within 30 seconds.
   - files under `/etc/dhis2-stack`, `/var/lib/dhis2-stack` and `/var/lib/dhis2-spike`
 
 ## Send back

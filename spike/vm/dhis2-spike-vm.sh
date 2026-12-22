@@ -56,9 +56,10 @@ Facts
   upstream-clean                         changes in the dhis2-server-tools checkout
   inventory-show                         inventory diff against hosts.template, plus host_vars
   dhis-conf <instance>                   server.base.url and server.https from dhis.conf
+  startup <instance>                     DHIS2's last start-up time, from Tomcat's log
 
 Toolkit and deploy.sh
-  prepare <toolkit-ref> <dhis2-version> <timezone>
+  prepare <toolkit-ref> <dhis2-version> <timezone> [proxmox-host-ip]
   mem <memory-mb> <instance>...          memory settings in host_vars (PLAN.md §4.3)
   add-instance <name> <ip> <version>     add an instance to the inventory
   base-url <instance> <url|->            set or clear server_base_url
@@ -280,6 +281,17 @@ cmd_dhis_conf() {
   kv https "$(lxc exec "$inst" -- sed -n 's/^server\.https *= *//p' /opt/dhis2/dhis.conf | head -n 1 || true)"
 }
 
+# How long Tomcat took to start DHIS2 the last time, from Tomcat's own log
+cmd_startup() {
+  local inst=$1 line ms
+  line=$(lxc exec "$inst" -- sh -c 'grep -h "Server startup in" /var/log/tomcat*/catalina.*.log 2>/dev/null | tail -n 1' || true)
+  if [[ -z $line ]]; then
+    line=$(lxc exec "$inst" -- sh -c 'journalctl -u "tomcat*" -o cat --no-pager 2>/dev/null | grep "Server startup in" | tail -n 1' || true)
+  fi
+  ms=$(grep -oE 'Server startup in \[?[0-9][0-9,]*\]? ?(ms|milliseconds)' <<<"$line" | grep -oE '[0-9][0-9,]*' | head -n 1 | tr -d ',' || true)
+  kv startup_ms "${ms:-unknown}"
+}
+
 # dns_query <server>: does the server answer an A query for a well-known name?
 dns_query() {
   python3 - "$1" 2>/dev/null <<'PY'
@@ -359,12 +371,21 @@ render_inventory() {
 }
 
 cmd_prepare() {
-  local ref=$1 version=$2 tz=$3
+  local ref=$1 version=$2 tz=$3 admin_ip=${4:-}
   wait_cloud_init
   wait_apt_idle
   log "Rate-limiting SSH and enabling ufw (deploy.sh refuses to run without it)"
   ufw limit 22/tcp >/dev/null
-  ufw --force enable >/dev/null
+  # ufw's limit rule refuses a sixth new connection from one address within
+  # 30 seconds. The Proxmox host makes many short ones, so its address skips
+  # the limit; the rule goes first because ufw stops at the first match.
+  if [[ $admin_ip =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
+    ufw insert 1 allow proto tcp from "$admin_ip" to any port 22 comment 'dhis2-stack: Proxmox host' >/dev/null ||
+      log "Could not add the ufw rule for ${admin_ip}; bursts of SSH connections may be refused"
+  fi
+  if grep -q 'Status: inactive' <<<"$(ufw status)"; then
+    ufw --force enable >/dev/null
+  fi
   log "Installing git and jq"
   apt_get update >/dev/null
   apt_get install git jq >/dev/null
@@ -382,6 +403,7 @@ cmd_prepare() {
   kv toolkit_ref "$ref"
   kv toolkit_commit "$(git -C "$TOOLKIT_DIR" rev-parse HEAD)"
   kv ufw "$(ufw status | head -n 1 || true)"
+  kv ssh_exempt "$(ufw status | grep -c 'dhis2-stack: Proxmox host' || true)"
 }
 
 mem_fmt() {
@@ -1232,6 +1254,7 @@ main() {
     upstream-clean) cmd_upstream_clean ;;
     inventory-show) cmd_inventory_show ;;
     dhis-conf) cmd_dhis_conf "$@" ;;
+    startup) cmd_startup "$@" ;;
     prepare) cmd_prepare "$@" ;;
     mem) cmd_mem "$@" ;;
     add-instance) cmd_add_instance "$@" ;;

@@ -25,8 +25,8 @@ It's prototype code. Whatever Phase 0 proves becomes `vm/dhis2-vm.sh`, `dhis2-st
   - one for the main VM
   - two for clones
   - optionally one for the engine probe, which uses DHCP by default
-- **RAM.** The main VM needs 12 GB. During `clone-test` a second 12 GB VM runs alongside it. With less RAM, add `--stop-main` to shut the main VM down during that step.
-- **Disk.** Expect about 40 GB on thin storage for the main VM at its peak (the demo database, a baseline copy of it, analytics tables and, briefly, a RAM snapshot). Each full clone adds about 30 GB while it exists.
+- **RAM.** The main VM needs 12 GB of free host RAM. During `clone-test` a second 12 GB VM runs alongside it; with less RAM, add `--stop-main` to shut the main VM down during that step. The engine probe briefly runs a 3 GB VM. Short of RAM, the host swaps and steps slow to a crawl, so preflight warns when free RAM looks too low.
+- **Disk.** Allow about 100 GB free on the VM storage. The main VM uses about 40 GB at its peak (the demo database, a baseline copy of it, analytics tables and, briefly, a RAM snapshot). The template is a full copy of about 30 GB that stays until `cleanup`, and each full clone adds about 30 GB while it exists. A thin pool that fills up makes VMs hang, so preflight warns below 100 GB.
 - **Optional:**
   - a storage without snapshot support (`STORAGE_NOSNAP`), to test a full clone and a database baseline there
   - a Cloudflare named tunnel's token and hostname, for the named-tunnel test
@@ -73,8 +73,8 @@ Leave `DNS` empty to give the VMs this host's DNS servers. Preflight checks the 
 | `reset-test` | 0.5 | Snapshot resets with and without RAM, a guest clock check and a database baseline reset | 15 to 25 min |
 | `clone-test` | 0.6 | Makes a full copy of the VM (like Proxmox's Clone), seals it and converts it to a template. It then makes a linked clone, a full clone on storage without snapshots, and a clone from a snapshot. | 30 to 60 min |
 | `tunnel-test` | 0.7 | Runs a `cloudflared` quick tunnel in the VM, with `server_base_url` set and cleared, plus the named tunnel if configured | 25 to 40 min |
-| `engine-probe` | 0.8 | Runs `engine-probe-vm.sh` unattended. It also tests the version gate with simulated 9.99 and 10.0 releases. | 5 to 10 min |
-| `add-instance` | 0.2 | Adds a 2.41 instance next to 2.43. It runs last because it needs the most RAM. | 20 to 30 min |
+| `engine-probe` | 0.8 | Runs `engine-probe-vm.sh` unattended, checks the small VM it creates, then removes that VM (unless `KEEP_CLONES=yes`). It also tests the version gate with simulated 9.99 and 10.0 releases. | 5 to 10 min |
+| `add-instance` | 0.2 | Adds a 2.41 instance next to 2.43. It runs last because it needs the most RAM inside the VM. | 20 to 30 min |
 | `report` / `bundle` | | Writes `report.md`, or packs the report, results and logs into a `.tar.gz` | |
 
 Other commands:

@@ -365,11 +365,15 @@ push_helpers() {
 }
 
 wait_ssh() {
-  local ip=$1 timeout=${2:-600} t0
+  local ip=$1 timeout=${2:-600} t0 next=120
   t0=$(now)
   while (($(now) - t0 < timeout)); do
     if vssh "$ip" true >/dev/null 2>&1; then
       return 0
+    fi
+    if (($(now) - t0 >= next)); then
+      info "Still waiting for SSH on ${ip} ($(dur $(($(now) - t0))))"
+      next=$((next + 120))
     fi
     sleep 5
   done
@@ -436,7 +440,7 @@ api_version() {
 
 # wait_api <ip> [instance] [timeout]: sets WAIT_SECONDS and API_VERSION
 wait_api() {
-  local ip=$1 inst=${2:-$INSTANCE} timeout=${3:-1800} t0 v
+  local ip=$1 inst=${2:-$INSTANCE} timeout=${3:-1800} t0 v next=120
   t0=$(now)
   API_VERSION=""
   while (($(now) - t0 < timeout)); do
@@ -445,6 +449,10 @@ wait_api() {
       WAIT_SECONDS=$(($(now) - t0))
       API_VERSION=$v
       return 0
+    fi
+    if (($(now) - t0 >= next)); then
+      info "Still waiting for DHIS2 at https://${ip}/${inst} ($(dur $(($(now) - t0))))"
+      next=$((next + 120))
     fi
     sleep 5
   done
@@ -501,6 +509,9 @@ clock_offset() {
 # --- Storage and VMs -----------------------------------------------------------------------
 
 storage_type() { pvesm status --storage "$1" 2>/dev/null | awk 'NR == 2 {print $2}' || true; }
+
+# Free space on a storage in GiB (pvesm reports KiB)
+storage_avail_gb() { pvesm status --storage "$1" 2>/dev/null | awk 'NR == 2 {print int($6 / 1048576)}' || true; }
 
 # Whether a storage accepts VM disk images (a default "local" does not)
 storage_has_images() {
@@ -586,6 +597,8 @@ ip_answers() { ping -c 1 -W 1 "$1" >/dev/null 2>&1; }
 
 host_avail_mb() { awk '/^MemAvailable:/ {print int($2 / 1024)}' /proc/meminfo; }
 
+host_swap_used_mb() { awk '/^SwapTotal:/ {t = $2} /^SwapFree:/ {f = $2} END {print int((t - f) / 1024)}' /proc/meminfo; }
+
 check_ram() {
   local need=$1 what=$2 avail
   avail=$(host_avail_mb)
@@ -631,6 +644,9 @@ require_main() {
     info "Starting VM ${VMID}"
     qm start "$VMID" >/dev/null
   fi
+  if (($(host_avail_mb) < 1024)); then
+    warn "Only $(host_avail_mb) MiB of RAM is free on this host ($(host_swap_used_mb) MiB in swap), so this step may crawl. Stop guests you don't need."
+  fi
   wait_ssh "$IP" 600 || die "Cannot reach ${IP} over SSH."
   push_helpers "$IP"
 }
@@ -639,7 +655,7 @@ require_main() {
 
 cmd_preflight() {
   say "Preflight checks"
-  local problems=0 pve t st entry id ip name owner dups src host_gw probe_ip=""
+  local problems=0 pve t st entry id ip name owner dups src host_gw need free_gb probe_ip=""
   if [[ $PROBE_IP_CIDR != dhcp ]]; then
     probe_ip=${PROBE_IP_CIDR%/*}
   fi
@@ -650,6 +666,18 @@ cmd_preflight() {
     "RAM $(awk '/^MemTotal:/ {print int($2 / 1024)}' /proc/meminfo) MiB, $(host_avail_mb) MiB available; kernel $(uname -r)"
   record env "Kit" INFO "$(git -C "$REPO_DIR" rev-parse --short HEAD 2>/dev/null || echo 'not a git checkout')" \
     "toolkit ${TOOLKIT_REF}, engine ${ENGINE_REF:0:12}, tested PVE ${TESTED_PVE}"
+  # Short of RAM, the host swaps and every step crawls. The main VM's RAM is
+  # already in use if it runs; the engine probe adds 3 GiB for a few minutes.
+  need=$((3072 + 1024))
+  if ! vm_running "$VMID"; then
+    need=$((need + MEMORY_MB))
+  fi
+  if (($(host_avail_mb) < need)); then
+    warn "Only $(host_avail_mb) MiB of RAM is available, and the spike needs about ${need} MiB more (the ${MEMORY_MB} MiB VM, plus 3 GiB briefly for the engine probe). The host may swap and steps may crawl: stop guests you don't need, or lower MEMORY_MB."
+  fi
+  if (($(host_swap_used_mb) > 1024)); then
+    warn "This host already has $(host_swap_used_mb) MiB in swap, so it is short of RAM"
+  fi
   if [[ ! -c /dev/kvm ]]; then
     fail "/dev/kvm is missing: turn on VT-x or AMD-V"
     problems=$((problems + 1))
@@ -739,7 +767,11 @@ cmd_preflight() {
     fail "storage ${STORAGE} does not allow disk images (Datacenter > Storage > Edit > Content)"
     problems=$((problems + 1))
   else
-    record env "VM storage" INFO "${STORAGE} (${st})" "snapshots: $(snapshot_support "$STORAGE")"
+    record env "VM storage" INFO "${STORAGE} (${st})" "snapshots: $(snapshot_support "$STORAGE"), $(storage_avail_gb "$STORAGE") GB free"
+    free_gb=$(storage_avail_gb "$STORAGE")
+    if [[ $free_gb =~ ^[0-9]+$ ]] && ((free_gb < 100)); then
+      warn "${STORAGE} has ${free_gb} GB free. At its peak the spike uses about 100 GB there (the VM, a template copy, a full clone and a RAM snapshot), counting what its VMs already use. A thin pool that fills up makes VMs hang."
+    fi
   fi
   if [[ -n $STORAGE_NOSNAP ]]; then
     st=$(storage_type "$STORAGE_NOSNAP")
@@ -969,7 +1001,8 @@ cmd_create() {
 # deploy_job <job> <task> <label>: run upstream's deploy.sh in the main VM and record it
 deploy_job() {
   local job=$1 task=$2 label=$3 rc=0 recap
-  vh "$IP" apt-hold on >/dev/null 2>&1 || true
+  info "Pausing Ubuntu's apt timers in the VM while deploy.sh runs"
+  vh "$IP" apt-hold on || true
   run_job "$IP" "$job" deploy-start "$job" || rc=$?
   vh "$IP" apt-hold off >/dev/null 2>&1 || true
   vh "$IP" timings "$job" >"$SPIKE_HOME/timings-${job}.txt" 2>&1 || true
@@ -1922,7 +1955,7 @@ probe_verify() {
 }
 
 cmd_engine_probe() {
-  local mode=${1:-unattended} v rc expect t0
+  local mode=${1:-unattended} v rc expect t0 id
   local -a base run
   [[ $mode == unattended || $mode == interactive ]] || die "Use 'engine-probe unattended' or 'engine-probe interactive'."
   say "0.8 Engine probe from this repository (${mode})"
@@ -1980,6 +2013,13 @@ cmd_engine_probe() {
   fi
   record 0.8 "probe script run (${mode})" PASS "$(dur $(($(now) - t0)))"
   probe_verify "$mode"
+  # The probe VM has done its job; stop it holding host RAM through later steps.
+  id=$(kv_get VMID "$(cat "$STATE/probe-result.env" 2>/dev/null || true)")
+  if [[ $KEEP_CLONES == yes ]]; then
+    info "Keeping probe VM ${id} (KEEP_CLONES=yes)"
+  elif [[ -n $id ]] && vm_exists "$id" && vm_is_ours "$id"; then
+    destroy_vm "$id"
+  fi
   mark_done engine-probe
 }
 

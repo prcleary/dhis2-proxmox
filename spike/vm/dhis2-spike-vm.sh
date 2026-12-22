@@ -101,15 +101,31 @@ wait_cloud_init() {
   cloud-init status --wait >/dev/null 2>&1 || true
 }
 
+# True while apt or dpkg is working: Ubuntu's daily apt services, or an apt,
+# apt-get or dpkg process. The unattended-upgrades service that only waits
+# for a shutdown runs all the time under the name "unattended-upgr" (the same
+# name as a real upgrade run), so process names alone can't tell them apart.
+apt_busy() {
+  local states
+  states=$(systemctl show -p ActiveState --value apt-daily.service apt-daily-upgrade.service 2>/dev/null || true)
+  if grep -qxE 'activating|active|deactivating|reloading' <<<"$states"; then
+    return 0
+  fi
+  pgrep -x 'apt|apt-get|dpkg' >/dev/null
+}
+
 wait_apt_idle() {
   local i
   for ((i = 0; i < 180; i++)); do
-    if ! pgrep -x 'apt|apt-get|dpkg|unattended-upgr' >/dev/null; then
+    if ! apt_busy; then
       return 0
+    fi
+    if ((i % 12 == 0)); then
+      log "Waiting for apt in the VM to finish (Ubuntu's daily apt run or an upgrade), $((i / 12)) min so far"
     fi
     sleep 5
   done
-  log "apt or dpkg is still busy after 15 minutes; continuing anyway"
+  log "apt is still busy after 15 minutes; continuing anyway"
 }
 
 apt_get() { DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=900 -yq "$@"; }
@@ -727,11 +743,9 @@ cmd_apt_hold() {
     on)
       systemctl stop apt-daily.timer apt-daily-upgrade.timer >/dev/null 2>&1 || true
       wait_apt_idle
-      kv apt_timers paused
       ;;
     off)
       systemctl start apt-daily.timer apt-daily-upgrade.timer >/dev/null 2>&1 || true
-      kv apt_timers running
       ;;
     *) die "apt-hold: on or off" ;;
   esac

@@ -561,7 +561,58 @@ vm_config() { qm config "$1" 2>/dev/null || true; }
 
 vm_is_template() { grep -q '^template: 1' <<<"$(vm_config "$1")"; }
 
-vm_is_ours() { grep -qE '^tags:.*dhis2-(spike|probe)' <<<"$(vm_config "$1")"; }
+# The SMBIOS UUID of the main VM, as recorded from inside it when the kit created it
+recorded_main_uuid() {
+  local f
+  for f in "$STATE/facts-main-created.txt" "$STATE/facts-main.txt"; do
+    if [[ -s $f ]]; then
+      kv_get product_uuid "$(cat "$f")"
+      return 0
+    fi
+  done
+}
+
+# A guest is the kit's if it carries the kit's tag. The main VM is also
+# recognised by its SMBIOS UUID, in case its tags were edited in the web UI.
+vm_is_ours() {
+  local cfg uuid want
+  cfg=$(vm_config "$1")
+  if grep -qE '^tags:.*dhis2-(spike|probe)' <<<"$cfg"; then
+    return 0
+  fi
+  [[ $1 == "$VMID" ]] || return 1
+  want=$(recorded_main_uuid)
+  uuid=$(sed -n 's/^smbios1:.*uuid=\([0-9a-fA-F-]*\).*/\1/p' <<<"$cfg")
+  [[ -n $want && ${uuid,,} == "${want,,}" ]]
+}
+
+# Name, tags and lock of a guest, or why its config could not be read
+vm_summary() {
+  local cfg rc=0 name tags lock
+  cfg=$(qm config "$1" 2>&1) || rc=$?
+  if ((rc != 0)); then
+    printf 'qm config failed: %s' "$(head -n 1 <<<"$cfg")"
+    return 0
+  fi
+  name=$(sed -n 's/^name: //p' <<<"$cfg")
+  tags=$(sed -n 's/^tags: //p' <<<"$cfg")
+  lock=$(sed -n 's/^lock: //p' <<<"$cfg")
+  printf 'name %s, tags %s%s' "${name:-none}" "${tags:-none}" "${lock:+, locked (${lock})}"
+}
+
+# Puts the kit's tags back on the main VM if they were removed or edited
+ensure_main_tags() {
+  local tags new
+  tags=$(sed -n 's/^tags: //p' <<<"$(vm_config "$VMID")")
+  if [[ ";${tags};" == *";dhis2-spike;"* ]]; then
+    return 0
+  fi
+  new=$(printf '%s;dhis2;dhis2-lab;dhis2-spike' "$tags" | tr ';, ' '\n' | awk 'NF && !seen[$0]++' | paste -sd ';' -)
+  if qm set "$VMID" --tags "$new" >/dev/null 2>&1; then
+    warn "VM ${VMID} had lost its dhis2-spike tag (its tags were '${tags:-none}'); added it back"
+  fi
+  return 0
+}
 
 wait_vm_stopped() {
   local id=$1 timeout=${2:-300} t0
@@ -640,6 +691,8 @@ destroy_vm() {
 
 require_main() {
   vm_exists "$VMID" || die "VM ${VMID} does not exist yet: run './phase0.sh create' first."
+  vm_is_ours "$VMID" || die "VMID ${VMID} is not the spike VM ($(vm_summary "$VMID"))."
+  ensure_main_tags
   if ! vm_running "$VMID"; then
     info "Starting VM ${VMID}"
     qm start "$VMID" >/dev/null
@@ -804,7 +857,7 @@ cmd_preflight() {
       if vm_is_ours "$id"; then
         info "VMID ${id} (${name}) exists from an earlier run"
       else
-        fail "VMID ${id} (${name}) is used by another guest"
+        fail "VMID ${id} (${name}) is used by another guest ($(vm_summary "$id")). The kit only touches guests tagged dhis2-spike or dhis2-probe; if this is the spike VM, add that tag back in the web UI."
         problems=$((problems + 1))
       fi
       continue
@@ -926,7 +979,8 @@ cmd_create() {
   local fmt t0 t_boot facts fresh=no
   local -a args
   if vm_exists "$VMID"; then
-    vm_is_ours "$VMID" || die "VMID ${VMID} is in use by another guest."
+    vm_is_ours "$VMID" || die "VMID ${VMID} is in use by another guest ($(vm_summary "$VMID"))."
+    ensure_main_tags
     ok "VM ${VMID} exists from an earlier run"
     sync_vm_network
     if ! vm_running "$VMID"; then
@@ -1551,7 +1605,7 @@ boot_and_verify() {
 
 remove_if_ours() {
   vm_exists "$1" || return 0
-  vm_is_ours "$1" || die "VMID $1 is in use by another guest."
+  vm_is_ours "$1" || die "VMID $1 is in use by another guest ($(vm_summary "$1"))."
   info "Removing VM $1 left from an earlier run"
   destroy_vm "$1" quiet
 }
@@ -1983,7 +2037,7 @@ cmd_engine_probe() {
   done
 
   if vm_exists "$PROBE_VMID"; then
-    vm_is_ours "$PROBE_VMID" || die "VMID ${PROBE_VMID} is in use by another guest."
+    vm_is_ours "$PROBE_VMID" || die "VMID ${PROBE_VMID} is in use by another guest ($(vm_summary "$PROBE_VMID"))."
     confirm "Remove the probe VM ${PROBE_VMID} from an earlier run?" || die "Stopped."
     destroy_vm "$PROBE_VMID" quiet
   fi

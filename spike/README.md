@@ -86,7 +86,7 @@ Other commands:
 
 ## What it changes
 
-- **VMs.** It only creates, changes or destroys VMs it tags `dhis2-spike` or `dhis2-probe`, at the VMIDs in `phase0.env`.
+- **VMs.** It only creates, changes or destroys VMs it tags `dhis2-spike` or `dhis2-probe`, at the VMIDs in `phase0.env`. It also recognises its main VM by the SMBIOS UUID it recorded when it created it, and puts the tag back if it has been removed.
 - **Host packages.** It installs `jq` if it's missing. It installs `postgresql-client` for the `psql` tests, after asking. The engine probe, like any community-scripts VM script, installs `libguestfs-tools` if it's missing.
 - **Host files.** It writes only to `SPIKE_HOME` (default `/root/dhis2-spike`): state, logs, the image cache, its SSH key and the database password. The engine probe also uses the engine's usual image cache in `/var/lib/vz/template/cache`.
 - **Inside the VM.** It never edits files tracked by dhis2-server-tools; the report confirms this. It writes:

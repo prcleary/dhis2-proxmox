@@ -660,10 +660,13 @@ check_ram() {
   confirm "Start it anyway?" || die "Stopped. Free some RAM, or add --stop-main to shut the main VM down during clone-test."
 }
 
+# The VM's disk images left on any storage. Only names carrying the VMID count:
+# pvesm also lists snippets and other files that no VM owns.
 leftover_volumes() {
   local id=$1 s out=""
   for s in $(pvesm status --content images 2>/dev/null | awk 'NR > 1 && $3 == "active" {print $1}'); do
-    out+=$(pvesm list "$s" --vmid "$id" 2>/dev/null | awk 'NR > 1 {printf "%s ", $1}' || true)
+    out+=$(pvesm list "$s" --vmid "$id" --content images 2>/dev/null |
+      awk -v id="$id" 'NR > 1 && ($1 ~ ("(vm|base)-" id "-") || $1 ~ ("/" id "/")) {printf "%s ", $1}' || true)
   done
   echo "${out% }"
 }
@@ -1238,11 +1241,13 @@ db_checks() {
   else
     record "$task" "sessions act as the owner role" FAIL "current_user ${out%%,*}"
   fi
-  out=$(psql_lan "$ip" require -c 'SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()' 2>&1 || true)
-  if [[ $out == t ]]; then
-    record "$task" "SSL in use" PASS "pg_stat_ssl.ssl = t"
+  # pg_stat_ssl hides SSL details from a session running as another role (SET
+  # ROLE), which is how this role works, so ask the client about its connection.
+  out=$(psql_lan "$ip" require -c '\conninfo' 2>&1 || true)
+  if grep -qE 'SSL connection \(|SSL Connection *\| *(true|yes)' <<<"$out"; then
+    record "$task" "SSL in use" PASS "$(grep -oE 'TLSv[0-9.]+' <<<"$out" | head -n 1 || true)" "psql \\conninfo"
   else
-    record "$task" "SSL in use" FAIL "$out"
+    record "$task" "SSL in use" FAIL "$(tr '\n' ' ' <<<"$out" | cut -c1-200)"
   fi
   t="spike_probe_$(date +%s)"
   owner=$(psql_lan "$ip" require -c "CREATE TABLE ${t} (id int)" \
@@ -1267,7 +1272,7 @@ cmd_db_access() {
   require_main
   ensure_psql
   # "Survives a deploy.sh run" needs a real run each time; a job still running is re-attached.
-  local out t0 status FORCE=yes
+  local out t0 status fwd FORCE=yes
   t0=$(now)
   out=$(vh "$IP" dbaccess-on "$LAN_CIDR" "$DB_ROLE" nat "$INSTANCE")
   record 0.3 "database access set up (DNAT block in before.rules)" PASS "$(dur $(($(now) - t0)))" \
@@ -1289,6 +1294,15 @@ cmd_db_access() {
   if [[ $(psql_lan "$IP" require -c 'SELECT current_user' 2>/dev/null) == "$INSTANCE" ]]; then
     record 0.3 "alternative: LXD forward port plus ufw route rules" PASS "psql works" \
       "$(kv_get forwards "$(vh "$IP" dbaccess-status "$DB_ROLE" "$INSTANCE")")"
+    # Upstream manages that forward, so check that its next run keeps the extra port
+    deploy_job deploy-3-forward 0.3 "deploy.sh run with the LXD forward port" ||
+      die "deploy.sh failed with the LXD forward port in place."
+    fwd=$(kv_get forwards "$(vh "$IP" dbaccess-status "$DB_ROLE" "$INSTANCE")")
+    if [[ $(psql_lan "$IP" require -c 'SELECT current_user' 2>/dev/null) == "$INSTANCE" ]]; then
+      record 0.3 "LXD forward port survives a deploy.sh run" PASS "psql still works" "$fwd"
+    else
+      record 0.3 "LXD forward port survives a deploy.sh run" FAIL "psql no longer works" "$fwd"
+    fi
   else
     record 0.3 "alternative: LXD forward port plus ufw route rules" FAIL "psql failed"
   fi
@@ -1376,11 +1390,17 @@ cmd_seed() {
     out=$(vh "$IP" filestore-verify "$INSTANCE")
     stored=$(kv_get fileresources_stored "$out")
     present=$(kv_get fileresources_present "$out")
-    if [[ $stored =~ ^[0-9]+$ ]] && ((stored > 0)) && [[ $present == "$stored" ]]; then
+    if [[ $stored == 0 ]]; then
+      record 0.4 "file resources found in the file store" INFO "none stored in this database" \
+        "nothing to compare; the .filestore rows above show what the archive holds"
+    elif [[ $stored =~ ^[0-9]+$ && $present == "$stored" ]]; then
       record 0.4 "file resources found in the file store" PASS "${present} of ${stored}"
     else
       record 0.4 "file resources found in the file store" WARN "${present:-?} of ${stored:-?}"
     fi
+    n=$(api "https://${IP}/${INSTANCE}/api/apps" | jq -r 'if type == "array" then length else empty end' 2>/dev/null || true)
+    record 0.4 "apps listed by the API" INFO "${n:-unknown}" \
+      "$(awk -F/ '{sub(/^\.\//, "")} $1 == "apps" && $2 != "" {print $2}' "$STATE/filestore-listing.txt" 2>/dev/null | sort -u | wc -l) app folders in the .filestore"
   fi
   n=$(api "https://${IP}/${INSTANCE}/api/organisationUnits?fields=id&pageSize=1" | jq -r '.pager.total // empty' 2>/dev/null || true)
   if [[ $n =~ ^[0-9]+$ ]] && ((n > 0)); then
@@ -1419,17 +1439,28 @@ cmd_seed() {
 # --- 0.5 reset-test -------------------------------------------------------------------------------
 
 reset_snapshot() {
-  local ram=$1 name label what t0 t_rb marker n off
-  if [[ $ram == yes ]]; then
-    name=spike-ram label="snapshot reset (RAM)" what="with RAM"
-  else
-    name=spike-base label="snapshot reset (no RAM)" what="without RAM"
-  fi
+  local mode=$1 name label what t0 t_rb marker n off
+  case $mode in
+    no) name=spike-base label="snapshot reset (no RAM)" what="without RAM" ;;
+    ram) name=spike-ram label="snapshot reset (RAM)" what="with RAM" ;;
+    ram-sync) name=spike-ramsync label="snapshot reset (RAM, clock sync on)" what="with RAM (clock sync on)" ;;
+    *) die "reset_snapshot: unknown mode ${mode}" ;;
+  esac
   if grep -qw "$name" <<<"$(qm listsnapshot "$VMID" 2>/dev/null)"; then
     qm delsnapshot "$VMID" "$name" >/dev/null
   fi
+  # A rollback restores the VM config saved in the snapshot, so the clock sync
+  # setting has to be in place before the snapshot is taken.
+  if [[ $mode == ram ]] && ! set_time_sync 0; then
+    record 0.5 "$label" FAIL "could not turn the guest agent's sync-time-on-resume off"
+    return 0
+  fi
+  if [[ $mode == ram-sync ]] && ! set_time_sync 1; then
+    record 0.5 "$label" FAIL "could not turn the guest agent's sync-time-on-resume on"
+    return 0
+  fi
   t0=$(now)
-  if [[ $ram == yes ]]; then
+  if [[ $mode != no ]]; then
     qm snapshot "$VMID" "$name" --vmstate 1 --description "Phase 0 spike baseline with RAM" >/dev/null || {
       record 0.5 "snapshot ${what} taken" FAIL "qm snapshot failed"
       return 0
@@ -1446,7 +1477,7 @@ reset_snapshot() {
     return 0
   fi
   t0=$(now)
-  if [[ $ram == yes ]]; then
+  if [[ $mode != no ]]; then
     qm rollback "$VMID" "$name" >/dev/null
   else
     qm rollback "$VMID" "$name" --start 1 >/dev/null
@@ -1467,14 +1498,48 @@ reset_snapshot() {
   else
     record 0.5 "change gone after ${label}" FAIL "the test constant is still there (${n})"
   fi
-  if [[ $ram == yes ]]; then
+  if [[ $mode == ram ]]; then
     off=$(clock_offset "$IP")
-    record 0.5 "guest clock right after the RAM rollback" "$(clock_status "$off")" "${off} s against this host"
+    record 0.5 "guest clock right after the RAM rollback" "$(clock_status "$off")" "${off} s against this host" \
+      "sync-time-on-resume off (the Proxmox default)"
     sleep 60
     off=$(clock_offset "$IP")
     record 0.5 "guest clock 60 s later" "$(clock_status "$off")" "${off} s against this host"
+  elif [[ $mode == ram-sync ]]; then
+    off=$(clock_offset "$IP")
+    record 0.5 "guest clock right after the RAM rollback with sync-time-on-resume" "$(clock_status "$off")" \
+      "${off} s against this host" "agent: $(agent_option)"
+  fi
+  if [[ $mode != no ]]; then
     qm delsnapshot "$VMID" "$name" >/dev/null || true
   fi
+}
+
+agent_option() { qm config "$VMID" --current 1 2>/dev/null | awk '$1 == "agent:" {print $2}' || true; }
+
+time_sync_applied() {
+  if [[ $1 == 1 ]]; then
+    [[ $(agent_option) == *sync-time-on-resume=1* ]]
+  else
+    [[ $(agent_option) != *sync-time-on-resume=1* ]]
+  fi
+}
+
+# set_time_sync <0|1>: whether Proxmox sets the guest clock through the guest
+# agent after a RAM rollback; reboots the VM if the change cannot apply live
+set_time_sync() {
+  local opt="enabled=1,fstrim_cloned_disks=1"
+  if [[ $1 == 1 ]]; then
+    opt+=",sync-time-on-resume=1"
+  fi
+  qm set "$VMID" --agent "$opt" >/dev/null || return 1
+  if time_sync_applied "$1"; then
+    return 0
+  fi
+  info "Rebooting the VM to apply the guest agent setting"
+  qm reboot "$VMID" >/dev/null || return 1
+  wait_api "$IP" "$INSTANCE" 1200 || return 1
+  time_sync_applied "$1"
 }
 
 clock_status() {
@@ -1537,7 +1602,8 @@ cmd_reset_test() {
   wait_api "$IP" "$INSTANCE" 900 || die "DHIS2 is not answering on ${IP}."
   if [[ $(snapshot_support "$STORAGE") == yes ]]; then
     reset_snapshot no
-    reset_snapshot yes
+    reset_snapshot ram
+    reset_snapshot ram-sync
   else
     record 0.5 "snapshot resets" SKIP "" "${STORAGE} cannot take snapshots"
   fi
@@ -1794,12 +1860,14 @@ cmd_clone_test() {
 
 # --- 0.7 tunnel-test -------------------------------------------------------------------------------
 
-# Polls a URL until the DHIS2 API answers through it; sets WAIT_SECONDS
+# wait_public_api <base url> <timeout> [curl options]: polls until the DHIS2
+# API answers through the URL; sets WAIT_SECONDS
 wait_public_api() {
-  local base=$1 timeout=${2:-180} t0 v
+  local base=$1 timeout=$2 t0 v
+  shift 2
   t0=$(now)
   while (($(now) - t0 < timeout)); do
-    v=$(api "${base}/${INSTANCE}/api/system/info" | jq -r '.version // empty' 2>/dev/null || true)
+    v=$(api "$@" "${base}/${INSTANCE}/api/system/info" | jq -r '.version // empty' 2>/dev/null || true)
     if [[ -n $v ]]; then
       WAIT_SECONDS=$(($(now) - t0))
       return 0
@@ -1809,7 +1877,14 @@ wait_public_api() {
   return 1
 }
 
-login_result() { curl -sk -L -o /dev/null -w '%{http_code} %{url_effective}' --max-time 60 "$1" 2>/dev/null || true; }
+# login_result [curl options] <url>: final status and address after redirects
+login_result() { curl -sk -L -o /dev/null -w '%{http_code} %{url_effective}' --max-time 60 "$@" 2>/dev/null || true; }
+
+# An address of Cloudflare's edge. Every edge address serves every proxied
+# name, so a new quick tunnel can be reached through one before its DNS record
+# is visible. Asking DNS too early gets a "no such name" answer that resolvers
+# cache for minutes.
+cf_edge_ip() { getent ahostsv4 trycloudflare.com 2>/dev/null | awk 'NR == 1 {print $1}' || true; }
 
 named_tunnel_test() {
   local out code
@@ -1848,18 +1923,29 @@ cmd_tunnel_test() {
   require_main
   wait_api "$IP" "$INSTANCE" 900 || die "DHIS2 is not answering on ${IP}."
   # Each run gets a new quick-tunnel address, so its deploy.sh runs must really run.
-  local out url res conf FORCE=yes
+  local out url host edge route="through DNS" res conf FORCE=yes
+  local -a via=()
   out=$(vh "$IP" tunnel-install)
   record 0.7 "cloudflared installed in the VM" INFO "$(kv_get cloudflared "$out")"
 
   out=$(vh "$IP" tunnel-quick-start) || die "The quick tunnel did not start."
   url=$(kv_get quick_url "$out")
-  if wait_public_api "$url" 180; then
-    record 0.7 "quick tunnel reaches the DHIS2 API" PASS "after $(dur "$WAIT_SECONDS")" "$url"
+  host=${url#https://}
+  record 0.7 "quick tunnel connected to Cloudflare" INFO "$(kv_get quick_connected "$out")" "$url"
+  edge=$(cf_edge_ip)
+  if [[ -n $edge ]]; then
+    via=(--resolve "${host}:443:${edge}")
+    route="through Cloudflare edge ${edge}"
+  fi
+  if wait_public_api "$url" 180 "${via[@]}"; then
+    record 0.7 "quick tunnel reaches the DHIS2 API" PASS "after $(dur "$WAIT_SECONDS")" "${url}, ${route}"
+  elif ((${#via[@]})) && wait_public_api "$url" 300; then
+    via=()
+    record 0.7 "quick tunnel reaches the DHIS2 API" PASS "through DNS, $(dur "$WAIT_SECONDS") after the edge address gave up" "$url"
   else
     record 0.7 "quick tunnel reaches the DHIS2 API" FAIL "$url"
   fi
-  res=$(login_result "${url}/${INSTANCE}/")
+  res=$(login_result "${via[@]}" "${url}/${INSTANCE}/")
   if [[ ${res%% *} == 200 ]]; then
     record 0.7 "login page through the tunnel" PASS "${res#* }"
   else
@@ -1886,8 +1972,8 @@ cmd_tunnel_test() {
   else
     record 0.7 "LAN login page by IP with server_base_url" WARN "$res" "a browser on the LAN would end up on the public address"
   fi
-  if wait_public_api "$url" 300; then
-    res=$(login_result "${url}/${INSTANCE}/")
+  if wait_public_api "$url" 300 "${via[@]}"; then
+    res=$(login_result "${via[@]}" "${url}/${INSTANCE}/")
     record 0.7 "login page through the tunnel with server_base_url" INFO "$res"
   fi
 
@@ -1900,6 +1986,11 @@ cmd_tunnel_test() {
     record 0.7 "server.base.url removed again" FAIL "$(kv_get base_url "$conf")"
   fi
   vh "$IP" tunnel-quick-stop >/dev/null 2>&1 || true
+  if getent ahostsv4 "$host" >/dev/null 2>&1; then
+    record 0.7 "quick-tunnel name in DNS" INFO "resolves from this host"
+  else
+    record 0.7 "quick-tunnel name in DNS" INFO "does not resolve from this host yet" "a new name looked up too early is cached as missing"
+  fi
   # Clearing the URL restarts Tomcat; later steps expect DHIS2 to answer.
   wait_dhis2 0.7 "DHIS2 ready after clearing server_base_url" || true
 

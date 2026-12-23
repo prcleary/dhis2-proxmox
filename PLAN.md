@@ -6,6 +6,8 @@
 >
 > **Revision 3 (21 Dec 2026)** adds your second round of answers ([what changed](#what-changed-since-revision-1)). As in revision 2, the appliance VM ("Mode B" in revision 1) is the design. Testing integrations against the DHIS2 database and API comes first, and production use may follow.
 >
+> **Phase 0 is done, and the verdict is go.** Timings in this plan are now the measured ones ([results](spike/RESULTS.md)).
+>
 > Baselines examined:
 >
 > - dhis2-server-tools **v1.15.1** (released 3 Dec 2026)
@@ -84,16 +86,27 @@ Three pieces sit around it:
 - **Storage without snapshots** is fully supported: resets use a database baseline, and clones are full copies ([§4.5](#45-storage)). Templates can also be made with Proxmox's own tools ([§5.2](#52-creating-environments)).
 - **Cloudflare:** `cloudflared` runs inside each VM, and the tunnel only ever points at the web server ([§6](#6-external-access-later)).
 
-### What Phase 0 must confirm
+**After Phase 0**
 
-Nothing found so far threatens feasibility. These details need measuring or confirming on a real host:
+- **Timings** are measured: a fresh build with demo data takes about 15 minutes, and a clone about a minute ([§5.2](#52-creating-environments), [§5.5](#55-resetting-to-a-known-state)).
+- **Database access** has two proven ways to reach PostgreSQL. A follow-up check decides which one Phase 2.4 uses ([Phase 2](#phase-2-one-liner-mvp-with-the-testing-essentials-6-to-8-days)).
+- **The guest clock** is corrected by Proxmox after a RAM rollback, through `sync-time-on-resume` ([§3.3](#33-proxmox-ve-93)).
+- **Restores and baseline resets** re-apply the `integration` role's setting, which is dropped with the database (Phases 2.3 and 3.2).
 
-- how long a fresh build and a clone take to become ready
-- that the PostgreSQL access rule survives upstream re-runs
-- that clones re-identify cleanly, with a new IP, new SSH host keys and a re-created LXD port forward, including clones made with Proxmox's own Clone
-- that tables created through the LAN database role end up owned by DHIS2's own user
-- the format of the demo database's `.filestore` archive
-- that `server_base_url` works without an FQDN, which the tunnel design relies on
+### What Phase 0 confirmed
+
+Phase 0 ran the appliance VM on PVE 9.3.1, and every exit criterion was met ([results](spike/RESULTS.md)):
+
+- **Speed.** A fresh build with demo data is ready in about 15 minutes, and a clone in about a minute.
+- **Database access.** The PostgreSQL access rule survives upstream re-runs, and tables created through the LAN database role are owned by DHIS2's own user.
+- **Clones.** Every kind of clone re-identifies cleanly, with a new SMBIOS UUID, machine ID and SSH host keys, and the LXD port forward moved to its new IP. The kinds tested were a full copy (as Proxmox's Clone makes it), a linked clone of a template and a full clone from a snapshot.
+- **Demo data.** The `.filestore` archive is a tar.gz of DHIS2's file store folder.
+- **External access.** `server_base_url` works without an FQDN, and LAN access by IP keeps working.
+
+Two follow-up checks are in the kit:
+
+- whether an extra port on upstream's LXD forward survives `deploy.sh`
+- whether Proxmox's clock sync works after a RAM rollback
 
 ### Effort
 
@@ -132,7 +145,7 @@ Nothing found so far threatens feasibility. These details need measuring or conf
 | Several versions | Each instance's container OS follows its DHIS2 version. Versions before 2.42 get Ubuntu 22.04 with Tomcat 9, and 2.42 and later get 24.04 with Tomcat 10. With `dhis2_auto_upgrade`, upstream rebuilds a container when an upgrade needs a newer OS. | Several DHIS2 versions can run side by side in one VM, and major upgrades work as upstream designed. |
 | Version list | Resolved live from `releases.dhis2.org/v1/versions/stable.json`. `2.43` means the latest 43.x patch. | The wizard lists versions from the same source. |
 | Memory | The Tomcat heap is only set through `heap_memory_size`, and PostgreSQL is only tuned through `pg_*` variables (`conf.d/dhispg.conf` is written once). Otherwise each JVM takes 25% of the RAM it sees. | The wrapper computes heap and PostgreSQL settings from the VM's RAM and the number of instances ([§4.3](#43-memory-inside-the-vm)). |
-| Exposing PostgreSQL | Upstream's how-to (`docs/how-to/expose-container-port.md`) adds a DNAT rule, restricted by source address, to `/etc/ufw/before.rules`, plus `hostssl` lines in `pg_hba.conf`. There's no SNAT, so PostgreSQL sees the client's real IP. The postgres container also runs ufw, which upstream turns on when it opens port 5432 to the instances. | Database access follows upstream's recipe: a DNAT rule limited to your LAN, a ufw rule in the container, a `pg_hba` line and a dedicated role. |
+| Exposing PostgreSQL | Upstream's how-to (`docs/how-to/expose-container-port.md`) adds a DNAT rule, restricted by source address, to `/etc/ufw/before.rules`, plus `hostssl` lines in `pg_hba.conf`. There's no SNAT, so PostgreSQL sees the client's real IP. The postgres container also runs ufw, which upstream turns on when it opens port 5432 to the instances. | Database access uses a rule limited to your LAN, a ufw rule in the container, a `pg_hba` line and a dedicated role. In Phase 0, upstream's DNAT rule and an extra port on upstream's LXD forward both worked. A follow-up check picks one ([Phase 2.4](#phase-2-one-liner-mvp-with-the-testing-essentials-6-to-8-days)). |
 | Firewall block marker | On every run, upstream deletes any block in `/etc/ufw/before.rules` marked `NAT configuration`. | The wrapper's rules use their own marker. |
 | TLS without an FQDN | The self-signed certificate is generated without a CSR, so it names no host or address. Its paths are set in a static `default.conf`, which upstream creates once and never overwrites for nginx and OpenResty (apache2 rewrites its copy on every run). | Clones don't need a new certificate. On nginx and OpenResty, a certificate from a lab CA can replace it ([§5.4](#54-access-for-integration-tests)). |
 | FQDN behaviour | Once every instance has an FQDN, nginx and OpenResty add a default server that rejects requests by IP. Going by the template code, `server_base_url` is written to `dhis.conf` even when `fqdn` is empty. | Tunnels use `server_base_url` without `fqdn`, so LAN access by IP keeps working ([§6](#6-external-access-later)). |
@@ -155,7 +168,7 @@ Nothing found so far threatens feasibility. These details need measuring or conf
 - **Current release.** 9.3 came out on 25 Nov 2026 (Debian 13.8, kernel 7.0 and QEMU 11.1).
 - **Templates and clones.** Any VM can be converted to a template directly, with Convert to template in the web interface or `qm template`, and no backup is needed. You can also restore a backup to a new VM and convert that. `qm clone` from a template makes a linked clone by default, which needs LVM-thin, ZFS, Ceph RBD or qcow2 on file storage; elsewhere, clones are full copies. `--full` forces a full copy, `--snapname` clones from a snapshot, and `--name` and `--pool` set the name and pool.
 - **Snapshot support by storage.** LVM-thin, ZFS, Ceph RBD, Btrfs and qcow2 files on directory, NFS or SMB storage support snapshots. Raw files and thick LVM don't, although thick LVM can in 9.3 once volume-chain snapshots are turned on for it.
-- **Snapshots.** `qm snapshot --vmstate 1` includes RAM. `qm rollback --start` starts the VM after a rollback, and a snapshot with RAM resumes running, optionally syncing the guest clock (`--sync-time-on-resume`).
+- **Snapshots.** `qm snapshot --vmstate 1` includes RAM. `qm rollback --start` starts the VM after a rollback, and a snapshot with RAM resumes running. With `agent: enabled=1,sync-time-on-resume=1`, Proxmox then sets the guest clock through the guest agent. This is off by default, and without it Phase 0 saw the clock 11.5 s behind after a rollback.
 - **Teardown.** `qm destroy --purge` also removes the VM from backup, replication and HA jobs. `--destroy-unreferenced-disks` removes stray disks carrying the VM's ID.
 - **Cloud-init upgrades.** `--ciupgrade` is on by default and upgrades packages on first boot. The script turns it off: upstream's playbook upgrades packages itself, and clones then start faster.
 - **No nested virtualisation.** LXD runs system containers on the VM's own kernel, so the VM doesn't need nested virtualisation.
@@ -163,7 +176,7 @@ Nothing found so far threatens feasibility. These details need measuring or conf
 
 ### 3.4 DHIS2 demo databases
 
-- **Index.** `https://databases.dhis2.org/static-list.json` lists every file. The Sierra Leone demo is published for each release, for example `sierra-leone/2.43.3/dhis2-db-sierra-leone.sql.gz` (about 90 MB). It comes with a matching `.filestore` archive (about 127 MB) of documents and images. Major-version aliases exist, such as `sierra-leone/2.43/…`, and a Climate and Health demo is also published (`climate/laos/2.42/laos.sql.gz`).
+- **Index.** `https://databases.dhis2.org/static-list.json` lists every file. The Sierra Leone demo is published for each release, for example `sierra-leone/2.43.3/dhis2-db-sierra-leone.sql.gz` (about 90 MB). It comes with a matching `.filestore` archive (about 127 MB). Phase 0 found that this archive is a tar.gz of DHIS2's file store folder, holding installed apps (`apps/`) and job data (`jobData/`), and that it unpacks into `/opt/dhis2/files` in the instance container. Major-version aliases exist, such as `sierra-leone/2.43/…`, but they're small placeholders, so use the exact patch's files. A Climate and Health demo is also published (`climate/laos/2.42/laos.sql.gz`).
 - **Restoring.** The dumps are plain SQL, so upstream's `dhis2-restoredb` can restore them. It stops the instance container, recreates the database, restores the dump, fixes ownership and starts the container again.
 - **Analytics.** Analytics tables have to be generated after a restore (`POST /api/resourceTables/analytics`). That takes a while, so it's optional and best done once in a golden template.
 
@@ -191,7 +204,7 @@ flowchart LR
     client -->|"HTTPS 443"| host
     client -.->|"PostgreSQL 5432 (optional, LAN only)"| host
     host -->|forward| proxy
-    host -.->|DNAT| db
+    host -.->|5432, LAN only| db
     proxy --> inst
     inst --> db
     mon -.-> inst
@@ -213,7 +226,7 @@ Everything inside the VM is upstream's standard layout. The wrapper adds only th
 | Lab multi | 6 | 20 GB | 120 GB | Two or three instances, for example several DHIS2 versions |
 | Production small | 8 | 32 GB | 250 GB | Small production, with a backup job |
 
-Lab is the default. As in other community scripts, Advanced asks for vCPU, RAM and disk separately, starting from these values, and unattended runs accept `VM_CORES`, `VM_RAM` (in MiB) and `VM_DISK_SIZE`. The memory settings in [§4.3](#43-memory-inside-the-vm) follow whatever RAM you choose. Phase 0 checks the sizes against real use. On thin storage, disk space is only consumed as it's used.
+Lab is the default. As in other community scripts, Advanced asks for vCPU, RAM and disk separately, starting from these values, and unattended runs accept `VM_CORES`, `VM_RAM` (in MiB) and `VM_DISK_SIZE`. The memory settings in [§4.3](#43-memory-inside-the-vm) follow whatever RAM you choose. In Phase 0, a Lab VM used about 4 GB of its 12 GB after the first build, and 5.7 GB with a second instance. On thin storage, disk space is only consumed as it's used.
 
 ### 4.3 Memory inside the VM
 
@@ -283,11 +296,11 @@ flowchart LR
 
 ### 5.2 Creating environments
 
-| Way | Command | Expected time to ready (Phase 0 measures) | Use it for |
+| Way | Command | Time to ready (measured in Phase 0) | Use it for |
 |---|---|---|---|
-| Fresh build | The one-liner, or `dhis2-lab create` | About 25 to 45 minutes: downloads, containers, first DHIS2 start and data loading | The first build of each version, and production |
-| Clone of a golden template | `dhis2-lab clone <template>` (linked where the storage allows, otherwise a full copy) | A few minutes for a linked clone (boot plus a DHIS2 start). A full copy adds the time to copy the disk. | Everyday test environments |
-| Copy of an existing VM | `dhis2-lab clone <vmid> [--snapshot <name>]` (full copy) | Depends on disk size | Reproducing a problem together with its data |
+| Fresh build | The one-liner, or `dhis2-lab create` | About 12 to 15 minutes. Demo data adds about 1.5 minutes and analytics about 4.5 minutes. The first build also downloads the cloud image (about 2 minutes). | The first build of each version, and production |
+| Clone of a golden template | `dhis2-lab clone <template>` (linked where the storage allows, otherwise a full copy) | About a minute: a linked clone is created in seconds, and DHIS2 answers about a minute after it starts. A full copy adds the disk copy (49 s in Phase 0). | Everyday test environments |
+| Copy of an existing VM | `dhis2-lab clone <vmid> [--snapshot <name>]` (full copy) | About 2 minutes in Phase 0; depends on disk size | Reproducing a problem together with its data |
 
 **Making clones safe to run next to the original:**
 
@@ -305,7 +318,7 @@ flowchart LR
 | Option | Source | Notes |
 |---|---|---|
 | `none` | | DHIS2 creates an empty database on first start. |
-| `sierra-leone` (default) | databases.dhis2.org, matched to the instance's exact patch, with the major version as a fallback | Also restores the `.filestore` archive (format to confirm in Phase 0). |
+| `sierra-leone` (default) | databases.dhis2.org, matched to the instance's exact patch, or else the newest published patch of the same version (the major-version aliases are placeholders) | Also restores the `.filestore` archive: a tar.gz of the file store, unpacked into `/opt/dhis2/files`. |
 | `climate` | The Climate and Health demo, where it's published for the version | |
 | Your own dump | A URL, or a file on the PVE host (copied over SSH with the lab key) | Plain SQL (`.sql.gz`), restored with upstream's `dhis2-restoredb` |
 
@@ -352,11 +365,11 @@ Example `info --json` output:
 
 ### 5.5 Resetting to a known state
 
-| Method | Commands | Speed | What it restores |
+| Method | Commands | Speed (measured in Phase 0) | What it restores |
 |---|---|---|---|
-| VM snapshot with RAM | `dhis2-lab snapshot <vm> baseline --with-ram`, then `dhis2-lab reset <vm>` | Seconds to a minute; DHIS2 stays warm | Everything, including caches |
-| VM snapshot without RAM | `dhis2-lab snapshot <vm> baseline`, then `dhis2-lab reset <vm>` | About one DHIS2 start (minutes) | Everything on disk |
-| Database baseline | `dhis2-stack db baseline save <instance>`, then `dhis2-stack db baseline reset <instance>` | Grows with the database; needs no Proxmox snapshot | The instance's database only, copied back from a PostgreSQL template database |
+| VM snapshot with RAM | `dhis2-lab snapshot <vm> baseline --with-ram`, then `dhis2-lab reset <vm>` | DHIS2 answered 12 s after the rollback started, still warm. Taking the snapshot took 28 s. | Everything, including caches |
+| VM snapshot without RAM | `dhis2-lab snapshot <vm> baseline`, then `dhis2-lab reset <vm>` | DHIS2 answered about a minute after the rollback started. | Everything on disk |
+| Database baseline | `dhis2-stack db baseline save <instance>`, then `dhis2-stack db baseline reset <instance>` | About 40 s for the Sierra Leone database (1.8 GB), and grows with the database. Saving took 5 s. It needs no Proxmox snapshot. | The instance's database only, copied back from a PostgreSQL template database |
 
 By default, the baseline is a VM snapshot without RAM when the storage supports snapshots, and a database baseline when it doesn't. The database baseline works on any storage and keeps logs and monitoring history.
 
@@ -364,7 +377,7 @@ By default, the baseline is a VM snapshot without RAM when the storage supports 
 
 | Approach | Advantages | Disadvantages |
 |---|---|---|
-| One VM with several instances (`dhis2-stack instance add`) | One IP and one PostgreSQL server; uses less RAM | Resets affect every instance. Adding an instance re-runs the playbook (about 10 to 20 minutes). |
+| One VM with several instances (`dhis2-stack instance add`) | One IP and one PostgreSQL server; uses less RAM | Resets affect every instance. Adding an instance re-runs the playbook (about 5 minutes in Phase 0). |
 | One VM per version, cloned from templates | Independent resets and teardown; quick to create | More RAM and more IP addresses |
 
 Use one VM per version to keep tests isolated, and a multi-instance VM to compare versions side by side.
@@ -503,8 +516,8 @@ bash -c "$(curl -fsSL https://raw.githubusercontent.com/<you>/dhis2-proxmox/main
 1. The banner appears, followed by a one-time notice that this isn't an official community-scripts repository.
 2. **On the first run only**, you enter the lab defaults: bridge, VLAN, subnet, gateway, DNS, address pool, VMID range and SSH key. They're saved for later runs.
 3. You choose Default or Advanced. **Default asks nothing more.** It uses the next free IP and VMID, the Lab size, the latest DHIS2, Sierra Leone data, LAN database access and a baseline. To skip the demo data, choose Advanced or start the one-liner with `var_dhis2_seed=none`.
-4. The VM is created, which takes about 2 minutes.
-5. DHIS2 is built inside the VM, with progress streamed to your console (about 25 to 45 minutes). It's safe to close the console, and `dhis2-lab watch <vmid>` picks up the progress again.
+4. The VM is created and boots in under a minute. On the first run, downloading the cloud image adds about 2 minutes.
+5. DHIS2 is built inside the VM, with progress streamed to your console. That takes about 15 minutes with the demo data, or 20 with analytics. It's safe to close the console, and `dhis2-lab watch <vmid>` picks up the progress again.
 6. A summary appears ([§8.3](#83-summary-example)).
 
 ### 8.2 Advanced questions
@@ -621,6 +634,7 @@ Estimates assume one experienced bash, Ansible and Proxmox developer. Each phase
 
 - **Deliverable:** a spike report with timings and a go/no-go decision. The [spike kit](spike/README.md) runs these tasks on your host and writes the report (`spike/phase0.sh report`).
 - **Exit criteria:** a seeded DHIS2 is reachable on the LAN at a static IP, `psql` from the LAN works with the `integration` role, and a reset and a clone have been demonstrated. None of this modifies upstream files.
+- **Outcome:** all exit criteria met on PVE 9.3.1, and the verdict is go ([results](spike/RESULTS.md)).
 
 ### Phase 1: Foundations (3 to 4 days)
 
@@ -638,10 +652,10 @@ Estimates assume one experienced bash, Ansible and Proxmox developer. Each phase
 
 | # | Task |
 |---|---|
-| 2.1 | **Write `vm/dhis2-vm.sh`.** In order, it: <ul><li>loads the pinned engine and replaces `pve_check` ([§7.6](#76-engine-pin-and-new-proxmox-releases)).</li><li>asks for the lab defaults on the first run, then runs the Default or Advanced wizard. Advanced uses the engine's standard vCPU, RAM and disk prompts, and offers `none` for demo data and `dhcp` for the address.</li><li>allocates the IP and VMID.</li><li>downloads (or reuses) and verifies the cloud image.</li><li>adds the guest agent and base packages with `vm_customize`, uploads `stack.yml` and the first-boot script, and registers the script with `vm_firstboot_unit`.</li><li>creates the VM with its tags, pool, autostart setting and `--ciupgrade 0`, and sets the static IP and SSH key.</li><li>starts the VM, follows progress through the guest agent, waits with `vm_wait_http` and prints the summary.</li></ul> |
+| 2.1 | **Write `vm/dhis2-vm.sh`.** In order, it: <ul><li>loads the pinned engine and replaces `pve_check` ([§7.6](#76-engine-pin-and-new-proxmox-releases)).</li><li>asks for the lab defaults on the first run, then runs the Default or Advanced wizard. Advanced uses the engine's standard vCPU, RAM and disk prompts, and offers `none` for demo data and `dhcp` for the address.</li><li>allocates the IP and VMID.</li><li>downloads (or reuses) and verifies the cloud image.</li><li>adds the guest agent and base packages with `vm_customize`, uploads `stack.yml` and the first-boot script, and registers the script with `vm_firstboot_unit`.</li><li>creates the VM with its tags, pool, autostart setting and `--ciupgrade 0`, and sets the static IP and SSH key. The engine turns `ciupgrade` back on and applies extra tags only in `set_description`, so the script resets `ciupgrade` after `vm_provision` and calls `_vm_apply_tags` (both verified in Phase 0). The guest agent gets `sync-time-on-resume=1`, so Proxmox corrects the clock after a RAM rollback.</li><li>starts the VM, follows progress through the guest agent, waits with `vm_wait_http` and prints the summary.</li></ul> |
 | 2.2 | **Write the first-boot script,** which runs in the VM. It waits for the network, sets ufw to `limit 22` and enables it, installs the `dhis2-stack` release and checks out the toolkit tag. It then writes the inventory and runs `deploy.sh` from a systemd unit. The unit sets `USER` and the inventory is pre-written with mode 0600, because `deploy.sh` relies on both. It also waits for DHIS2 to answer, because upstream restarts Tomcat without waiting. It finishes with completion markers and a MOTD. The `limit` rule refuses a sixth new SSH connection within 30 seconds, so the first-boot script also lets the Proxmox host's address through ahead of it; otherwise `dhis2-lab` must reuse connections or use the guest agent (found in Phase 0). |
-| 2.3 | **Load data:** Sierra Leone, Climate or your own dump by URL, through `dhis2-restoredb`, plus the `.filestore`. |
-| 2.4 | **Open the database:** `db access on` and `off`, as a step the wrapper owns. It sets up the DNAT rule, the container ufw rule, the `pg_hba` line and the `integration` role, with owner rights by default. |
+| 2.3 | **Load data:** Sierra Leone, Climate or your own dump by URL, through `dhis2-restoredb`, plus the `.filestore` (unpacked into `/opt/dhis2/files`, owned by `tomcat`). A restore drops the `integration` role's per-database setting along with the database, so it's re-applied afterwards. |
+| 2.4 | **Open the database:** `db access on` and `off`, as a step the wrapper owns. It sets up the container ufw rule, the `pg_hba` line and the `integration` role, with owner rights by default. It forwards port 5432 from the LAN with an extra port on upstream's LXD forward, limited by ufw route rules, if Phase 0's follow-up check shows that port survives `deploy.sh`. Otherwise it uses upstream's DNAT recipe, whose jump rule `ufw reload` duplicates harmlessly. |
 | 2.5 | **Report:** `status`, `info --json` and `logs`, plus a baseline (snapshot or database) when requested. |
 
 - **Exit criteria:**
@@ -654,7 +668,7 @@ Estimates assume one experienced bash, Ansible and Proxmox developer. Each phase
 | # | Task |
 |---|---|
 | 3.1 | **Write `tools/dhis2-lab.sh`**, usable as a menu or an installed command: `list`, `info`, `watch`, `wait`, `snapshot`, `reset`, `destroy`, `prune` and expiry tags. |
-| 3.2 | **Add the database baseline:** `db baseline save` and `reset`, used automatically for resets on storage without snapshots. |
+| 3.2 | **Add the database baseline:** `db baseline save` and `reset`, used automatically for resets on storage without snapshots. A reset re-applies the `integration` role's per-database setting, which the copy drops. |
 | 3.3 | **Manage instances:** `instance add`, `remove` and `upgrade`, following upstream's rules. |
 | 3.4 | **Add the extras:** `api token`, and loading your own dump from a file on the PVE host, copied over SSH with the lab key. |
 
@@ -747,7 +761,7 @@ Estimates assume one experienced bash, Ansible and Proxmox developer. Each phase
 | `/munin/` | 401 without credentials, 200 with them |
 | `dhis2-backup` | Produces a non-trivial dump |
 | After `reset` | Changes made after the baseline are gone |
-| After `destroy` | No disks, snapshots or backup-job entries remain for the VMID |
+| After `destroy` | No disks, snapshots or backup-job entries remain for the VMID. Count only volumes named for it, because `pvesm list --vmid` also lists files that belong to no VM, such as snippets. |
 
 Also record whether a second run changes anything. Track this, but don't fail the build on it, because upstream may not be fully idempotent.
 
@@ -774,8 +788,8 @@ If you work on this part-time, expect it to take proportionally longer. If fast 
 
 | Risk | Likelihood | Impact | Mitigation |
 |---|---|---|---|
-| Fresh builds are slow (downloads, the first DHIS2 start and data loading) | High | Medium | Golden templates and clones, snapshot resets and host-side caches. Phase 0 measures the timings. |
-| Several lab VMs exhaust the host's RAM or disk | Medium | Medium | Size presets, autostart off, expiry and `prune`, thin disks and KSM |
+| Fresh builds are slow (downloads, the first DHIS2 start and data loading) | Low | Medium | Phase 0 measured about 15 minutes with demo data. Golden templates and clones (about a minute), snapshot resets and host-side caches make it faster still. |
+| Several lab VMs exhaust the host's RAM or disk | Medium | Medium | Size presets, autostart off, expiry and `prune`, thin disks and KSM. A Lab VM used about 4 GB of its 12 GB in Phase 0, so smaller sizes in Advanced suit hosts short of RAM. |
 | IP address conflicts | Medium | Medium | The allocator checks every guest config as well as ping and ARP, and you confirm the address. |
 | Some storage can't snapshot or make linked clones | Certain, on some of your storage | Medium | Detected for each VM. Resets use the database baseline, and clones are full copies. |
 | Clones share secrets, the certificate and DHIS2's system ID | Certain, by design | Low for testing | Build production VMs fresh, or run `rotate-secrets`. |
@@ -827,7 +841,7 @@ dhis2-proxmox/
 │   └── extras/                  # wrapper-owned steps run after dhis2.yml (database access, lab certificate)
 ├── compat/
 │   └── versions.env             # TESTED_TOOLKIT_TAG, MIN_TOOLKIT_TAG, ENGINE_REF, TESTED_PVE
-├── spike/                       # Phase 0 kit: phase0.sh, its in-VM helpers and the engine probe
+├── spike/                       # Phase 0 kit: phase0.sh, its in-VM helpers, the engine probe and RESULTS.md
 ├── tests/                       # unit, golden inventories, scenarios
 ├── docs/                        # usage, testing workflow, external access, troubleshooting
 └── .github/workflows/           # lint, unit, contract, canary, integration

@@ -62,20 +62,22 @@ Each command can be run on its own and again later. Results accumulate in `/root
 
 Leave `DNS` empty to give the VMs this host's DNS servers. Preflight checks the gateway and DNS servers from the host, and `create` checks them again from inside the VM. If the VM can't resolve names, `create` says whether the gateway, the internet connection or the DNS servers are at fault. Fix `phase0.env` and run the same command again: it applies the new settings to the existing VM and carries on.
 
-| Command | Task | What it does | Rough time |
+| Command | Task | What it does | Time on the test host |
 |---|---|---|---|
-| `create` | 0.1 | Downloads and verifies the Ubuntu 24.04 image, then creates the VM with q35, OVMF, host CPU, 4 vCPU, 12 GB and 80 GB, a static IP and `--ciupgrade 0`. It then installs the guest agent. | 5 to 10 min |
-| `deploy` | 0.1 | Enables ufw, checks out the toolkit tag and writes the inventory and memory settings. It then runs `deploy.sh` unmodified, records per-role timings and waits for DHIS2 to answer. | 15 to 25 min |
+| `create` | 0.1 | Downloads and verifies the Ubuntu 24.04 image, then creates the VM with q35, OVMF, host CPU, 4 vCPU, 12 GB and 80 GB, a static IP and `--ciupgrade 0`. It then installs the guest agent. | 3 min (2 min of it downloading the image, which is cached afterwards) |
+| `deploy` | 0.1 | Enables ufw, checks out the toolkit tag and writes the inventory and memory settings. It then runs `deploy.sh` unmodified, records per-role timings and waits for DHIS2 to answer. | 12 to 15 min (`deploy.sh` itself took 9m36s) |
 | `check` | 0.2 | Checks the login page, API, Glowroot and Munin from the LAN, and that PostgreSQL is closed by default | 1 min |
-| `redeploy` | 0.2 | Runs `deploy.sh` again to check idempotence | 5 to 10 min |
-| `db-access` | 0.3 | Opens PostgreSQL to the LAN for the `integration` role, then runs `psql` checks. It compares two ways of forwarding the port, then reruns `deploy.sh` to check access survives. | 15 to 20 min |
-| `seed` | 0.4 | Restores the Sierra Leone demo database with `dhis2-restoredb` and identifies the `.filestore` format. It then installs the file store and times an analytics run. | 30 to 60 min |
-| `reset-test` | 0.5 | Snapshot resets with and without RAM, a guest clock check and a database baseline reset | 15 to 25 min |
-| `clone-test` | 0.6 | Makes a full copy of the VM (like Proxmox's Clone), seals it and converts it to a template. It then makes a linked clone, a full clone on storage without snapshots, and a clone from a snapshot. | 30 to 60 min |
-| `tunnel-test` | 0.7 | Runs a `cloudflared` quick tunnel in the VM, with `server_base_url` set and cleared, plus the named tunnel if configured | 25 to 40 min |
-| `engine-probe` | 0.8 | Runs `engine-probe-vm.sh` unattended, checks the small VM it creates, then removes that VM (unless `KEEP_CLONES=yes`). It also tests the version gate with simulated 9.99 and 10.0 releases. | 5 to 10 min |
-| `add-instance` | 0.2 | Adds a 2.41 instance next to 2.43. It runs last because it needs the most RAM inside the VM. | 20 to 30 min |
+| `redeploy` | 0.2 | Runs `deploy.sh` again to check idempotence | 2 to 3 min |
+| `db-access` | 0.3 | Opens PostgreSQL to the LAN for the `integration` role, then runs `psql` checks. It compares two ways of forwarding the port, and reruns `deploy.sh` with each to check access survives. | 6 to 8 min |
+| `seed` | 0.4 | Restores the Sierra Leone demo database with `dhis2-restoredb` and identifies the `.filestore` format. It then installs the file store and times an analytics run. | 6 to 8 min, 4 of them analytics |
+| `reset-test` | 0.5 | Snapshot resets without RAM and with RAM, the second time with Proxmox's guest clock sync (`sync-time-on-resume`) on, plus a database baseline reset. Turning the clock sync on can reboot the VM once. | 5 to 8 min |
+| `clone-test` | 0.6 | Makes a full copy of the VM (like Proxmox's Clone), seals it and converts it to a template. It then makes a linked clone, a full clone on storage without snapshots, and a clone from a snapshot. | 6 to 10 min |
+| `tunnel-test` | 0.7 | Runs a `cloudflared` quick tunnel in the VM, with `server_base_url` set and cleared, plus the named tunnel if configured. It reaches the new tunnel through a Cloudflare edge address, because a brand-new name looked up too early is cached as missing. | 6 to 10 min |
+| `engine-probe` | 0.8 | Runs `engine-probe-vm.sh` unattended, checks the small VM it creates, then removes that VM (unless `KEEP_CLONES=yes`). It also tests the version gate with simulated 9.99 and 10.0 releases. | 4 to 6 min |
+| `add-instance` | 0.2 | Adds a 2.41 instance next to 2.43. It runs last because it needs the most RAM inside the VM. | 6 to 8 min |
 | `report` / `bundle` | | Writes `report.md`, or packs the report, results and logs into a `.tar.gz` | |
+
+The times were measured on the Phase 0 test host (a 20-thread i9-12900H with LVM-thin storage). Allow more on slower hosts or connections. Together, the steps of `all` add up to about an hour.
 
 Other commands:
 

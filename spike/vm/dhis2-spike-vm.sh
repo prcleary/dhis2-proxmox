@@ -1203,6 +1203,22 @@ cmd_tunnel_quick_start() {
   systemd-run --quiet --collect --unit="$QUICK_UNIT" --description="DHIS2 spike: Cloudflare quick tunnel" \
     /usr/bin/cloudflared tunnel --no-autoupdate --url "https://${proxy}:443" --no-tls-verify
   cmd_tunnel_quick_url
+  quick_wait_connected
+}
+
+# The address is printed before cloudflared has connected to Cloudflare's edge
+quick_wait_connected() {
+  local i journal since
+  since=$(cat "$STATE_DIR/quicktunnel.since" 2>/dev/null || echo 0)
+  for ((i = 0; i < 30; i++)); do
+    journal=$(journalctl -u "$QUICK_UNIT" --since "@${since}" -o cat --no-pager 2>/dev/null || true)
+    if grep -q 'Registered tunnel connection' <<<"$journal"; then
+      kv quick_connected "yes, $((i * 2)) s after the address appeared"
+      return 0
+    fi
+    sleep 2
+  done
+  kv quick_connected "no registered connection after 60 s"
 }
 
 cmd_tunnel_quick_url() {

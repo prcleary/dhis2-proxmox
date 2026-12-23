@@ -89,8 +89,8 @@ Three pieces sit around it:
 **After Phase 0**
 
 - **Timings** are measured: a fresh build with demo data takes about 15 minutes, and a clone about a minute ([§5.2](#52-creating-environments), [§5.5](#55-resetting-to-a-known-state)).
-- **Database access** has two proven ways to reach PostgreSQL. A follow-up check decides which one Phase 2.4 uses ([Phase 2](#phase-2-one-liner-mvp-with-the-testing-essentials-6-to-8-days)).
-- **The guest clock** is corrected by Proxmox after a RAM rollback, through `sync-time-on-resume` ([§3.3](#33-proxmox-ve-93)).
+- **Database access** goes through an extra port on upstream's LXD forward, which survives `deploy.sh` ([Phase 2](#phase-2-one-liner-mvp-with-the-testing-essentials-6-to-8-days)).
+- **The guest clock** is corrected by Proxmox after a RAM rollback, through `sync-time-on-resume`. This only works with `hwclock` in the VM, so every VM gets `util-linux-extra` ([§3.3](#33-proxmox-ve-93)).
 - **Restores and baseline resets** re-apply the `integration` role's setting, which is dropped with the database (Phases 2.3 and 3.2).
 
 ### What Phase 0 confirmed
@@ -103,10 +103,7 @@ Phase 0 ran the appliance VM on PVE 9.3.1, and every exit criterion was met ([re
 - **Demo data.** The `.filestore` archive is a tar.gz of DHIS2's file store folder.
 - **External access.** `server_base_url` works without an FQDN, and LAN access by IP keeps working.
 
-Two follow-up checks are in the kit:
-
-- whether an extra port on upstream's LXD forward survives `deploy.sh`
-- whether Proxmox's clock sync works after a RAM rollback
+A follow-up run settled how Phase 2.4 opens the database: an extra port on upstream's LXD forward also survives `deploy.sh`. It also found that Proxmox's clock sync after a RAM rollback needs `hwclock` in the VM.
 
 ### Effort
 
@@ -145,7 +142,7 @@ Two follow-up checks are in the kit:
 | Several versions | Each instance's container OS follows its DHIS2 version. Versions before 2.42 get Ubuntu 22.04 with Tomcat 9, and 2.42 and later get 24.04 with Tomcat 10. With `dhis2_auto_upgrade`, upstream rebuilds a container when an upgrade needs a newer OS. | Several DHIS2 versions can run side by side in one VM, and major upgrades work as upstream designed. |
 | Version list | Resolved live from `releases.dhis2.org/v1/versions/stable.json`. `2.43` means the latest 43.x patch. | The wizard lists versions from the same source. |
 | Memory | The Tomcat heap is only set through `heap_memory_size`, and PostgreSQL is only tuned through `pg_*` variables (`conf.d/dhispg.conf` is written once). Otherwise each JVM takes 25% of the RAM it sees. | The wrapper computes heap and PostgreSQL settings from the VM's RAM and the number of instances ([§4.3](#43-memory-inside-the-vm)). |
-| Exposing PostgreSQL | Upstream's how-to (`docs/how-to/expose-container-port.md`) adds a DNAT rule, restricted by source address, to `/etc/ufw/before.rules`, plus `hostssl` lines in `pg_hba.conf`. There's no SNAT, so PostgreSQL sees the client's real IP. The postgres container also runs ufw, which upstream turns on when it opens port 5432 to the instances. | Database access uses a rule limited to your LAN, a ufw rule in the container, a `pg_hba` line and a dedicated role. In Phase 0, upstream's DNAT rule and an extra port on upstream's LXD forward both worked. A follow-up check picks one ([Phase 2.4](#phase-2-one-liner-mvp-with-the-testing-essentials-6-to-8-days)). |
+| Exposing PostgreSQL | Upstream's how-to (`docs/how-to/expose-container-port.md`) adds a DNAT rule, restricted by source address, to `/etc/ufw/before.rules`, plus `hostssl` lines in `pg_hba.conf`. There's no SNAT, so PostgreSQL sees the client's real IP. The postgres container also runs ufw, which upstream turns on when it opens port 5432 to the instances. | Database access uses a rule limited to your LAN, a ufw rule in the container, a `pg_hba` line and a dedicated role. In Phase 0, upstream's DNAT rule and an extra port on upstream's LXD forward both worked and survived `deploy.sh`. The wrapper uses the forward port ([Phase 2.4](#phase-2-one-liner-mvp-with-the-testing-essentials-6-to-8-days)). |
 | Firewall block marker | On every run, upstream deletes any block in `/etc/ufw/before.rules` marked `NAT configuration`. | The wrapper's rules use their own marker. |
 | TLS without an FQDN | The self-signed certificate is generated without a CSR, so it names no host or address. Its paths are set in a static `default.conf`, which upstream creates once and never overwrites for nginx and OpenResty (apache2 rewrites its copy on every run). | Clones don't need a new certificate. On nginx and OpenResty, a certificate from a lab CA can replace it ([§5.4](#54-access-for-integration-tests)). |
 | FQDN behaviour | Once every instance has an FQDN, nginx and OpenResty add a default server that rejects requests by IP. Going by the template code, `server_base_url` is written to `dhis.conf` even when `fqdn` is empty. | Tunnels use `server_base_url` without `fqdn`, so LAN access by IP keeps working ([§6](#6-external-access-later)). |
@@ -168,7 +165,7 @@ Two follow-up checks are in the kit:
 - **Current release.** 9.3 came out on 25 Nov 2026 (Debian 13.8, kernel 7.0 and QEMU 11.1).
 - **Templates and clones.** Any VM can be converted to a template directly, with Convert to template in the web interface or `qm template`, and no backup is needed. You can also restore a backup to a new VM and convert that. `qm clone` from a template makes a linked clone by default, which needs LVM-thin, ZFS, Ceph RBD or qcow2 on file storage; elsewhere, clones are full copies. `--full` forces a full copy, `--snapname` clones from a snapshot, and `--name` and `--pool` set the name and pool.
 - **Snapshot support by storage.** LVM-thin, ZFS, Ceph RBD, Btrfs and qcow2 files on directory, NFS or SMB storage support snapshots. Raw files and thick LVM don't, although thick LVM can in 9.3 once volume-chain snapshots are turned on for it.
-- **Snapshots.** `qm snapshot --vmstate 1` includes RAM. `qm rollback --start` starts the VM after a rollback, and a snapshot with RAM resumes running. With `agent: enabled=1,sync-time-on-resume=1`, Proxmox then sets the guest clock through the guest agent. This is off by default, and without it Phase 0 saw the clock 11.5 s behind after a rollback.
+- **Snapshots.** `qm snapshot --vmstate 1` includes RAM. `qm rollback --start` starts the VM after a rollback, and a snapshot with RAM resumes running. With `agent: enabled=1,sync-time-on-resume=1`, Proxmox then sets the guest clock through the guest agent. This is off by default, and without it Phase 0 saw the clock 10 to 11.5 s behind after a rollback. The guest agent in Ubuntu 24.04 (QEMU 8.2) refuses to set the clock unless `/sbin/hwclock` exists. Ubuntu ships that in `util-linux-extra`, which the cloud image lacks, so the VM needs that package as well.
 - **Teardown.** `qm destroy --purge` also removes the VM from backup, replication and HA jobs. `--destroy-unreferenced-disks` removes stray disks carrying the VM's ID.
 - **Cloud-init upgrades.** `--ciupgrade` is on by default and upgrades packages on first boot. The script turns it off: upstream's playbook upgrades packages itself, and clones then start faster.
 - **No nested virtualisation.** LXD runs system containers on the VM's own kernel, so the VM doesn't need nested virtualisation.
@@ -652,10 +649,10 @@ Estimates assume one experienced bash, Ansible and Proxmox developer. Each phase
 
 | # | Task |
 |---|---|
-| 2.1 | **Write `vm/dhis2-vm.sh`.** In order, it: <ul><li>loads the pinned engine and replaces `pve_check` ([§7.6](#76-engine-pin-and-new-proxmox-releases)).</li><li>asks for the lab defaults on the first run, then runs the Default or Advanced wizard. Advanced uses the engine's standard vCPU, RAM and disk prompts, and offers `none` for demo data and `dhcp` for the address.</li><li>allocates the IP and VMID.</li><li>downloads (or reuses) and verifies the cloud image.</li><li>adds the guest agent and base packages with `vm_customize`, uploads `stack.yml` and the first-boot script, and registers the script with `vm_firstboot_unit`.</li><li>creates the VM with its tags, pool, autostart setting and `--ciupgrade 0`, and sets the static IP and SSH key. The engine turns `ciupgrade` back on and applies extra tags only in `set_description`, so the script resets `ciupgrade` after `vm_provision` and calls `_vm_apply_tags` (both verified in Phase 0). The guest agent gets `sync-time-on-resume=1`, so Proxmox corrects the clock after a RAM rollback.</li><li>starts the VM, follows progress through the guest agent, waits with `vm_wait_http` and prints the summary.</li></ul> |
+| 2.1 | **Write `vm/dhis2-vm.sh`.** In order, it: <ul><li>loads the pinned engine and replaces `pve_check` ([§7.6](#76-engine-pin-and-new-proxmox-releases)).</li><li>asks for the lab defaults on the first run, then runs the Default or Advanced wizard. Advanced uses the engine's standard vCPU, RAM and disk prompts, and offers `none` for demo data and `dhcp` for the address.</li><li>allocates the IP and VMID.</li><li>downloads (or reuses) and verifies the cloud image.</li><li>adds the guest agent, `util-linux-extra` and base packages with `vm_customize`. The agent needs that package's `hwclock` to set the clock. It then uploads `stack.yml` and the first-boot script, and registers the script with `vm_firstboot_unit`.</li><li>creates the VM with its tags, pool, autostart setting and `--ciupgrade 0`, and sets the static IP and SSH key. The engine turns `ciupgrade` back on and applies extra tags only in `set_description`, so the script resets `ciupgrade` after `vm_provision` and calls `_vm_apply_tags` (both verified in Phase 0). The guest agent gets `sync-time-on-resume=1`, so Proxmox corrects the clock after a RAM rollback.</li><li>starts the VM, follows progress through the guest agent, waits with `vm_wait_http` and prints the summary.</li></ul> |
 | 2.2 | **Write the first-boot script,** which runs in the VM. It waits for the network, sets ufw to `limit 22` and enables it, installs the `dhis2-stack` release and checks out the toolkit tag. It then writes the inventory and runs `deploy.sh` from a systemd unit. The unit sets `USER` and the inventory is pre-written with mode 0600, because `deploy.sh` relies on both. It also waits for DHIS2 to answer, because upstream restarts Tomcat without waiting. It finishes with completion markers and a MOTD. The `limit` rule refuses a sixth new SSH connection within 30 seconds, so the first-boot script also lets the Proxmox host's address through ahead of it; otherwise `dhis2-lab` must reuse connections or use the guest agent (found in Phase 0). |
 | 2.3 | **Load data:** Sierra Leone, Climate or your own dump by URL, through `dhis2-restoredb`, plus the `.filestore` (unpacked into `/opt/dhis2/files`, owned by `tomcat`). A restore drops the `integration` role's per-database setting along with the database, so it's re-applied afterwards. |
-| 2.4 | **Open the database:** `db access on` and `off`, as a step the wrapper owns. It sets up the container ufw rule, the `pg_hba` line and the `integration` role, with owner rights by default. It forwards port 5432 from the LAN with an extra port on upstream's LXD forward, limited by ufw route rules, if Phase 0's follow-up check shows that port survives `deploy.sh`. Otherwise it uses upstream's DNAT recipe, whose jump rule `ufw reload` duplicates harmlessly. |
+| 2.4 | **Open the database:** `db access on` and `off`, as a step the wrapper owns. It sets up the container ufw rule, the `pg_hba` line and the `integration` role, with owner rights by default. It forwards port 5432 from the LAN with an extra port on upstream's LXD forward, limited by ufw route rules. Phase 0 showed that this port survives `deploy.sh`. Re-identification copies every port of the forward to a clone's new address, although Phase 0 only saw it move ports 80 and 443. Upstream's DNAT recipe also works, and stays the fallback. |
 | 2.5 | **Report:** `status`, `info --json` and `logs`, plus a baseline (snapshot or database) when requested. |
 
 - **Exit criteria:**
@@ -667,7 +664,7 @@ Estimates assume one experienced bash, Ansible and Proxmox developer. Each phase
 
 | # | Task |
 |---|---|
-| 3.1 | **Write `tools/dhis2-lab.sh`**, usable as a menu or an installed command: `list`, `info`, `watch`, `wait`, `snapshot`, `reset`, `destroy`, `prune` and expiry tags. |
+| 3.1 | **Write `tools/dhis2-lab.sh`**, usable as a menu or an installed command: `list`, `info`, `watch`, `wait`, `snapshot`, `reset`, `destroy`, `prune` and expiry tags. After a RAM rollback, `reset` checks the guest clock through the guest agent, and restarts `systemd-timesyncd` if Proxmox's sync didn't correct it. |
 | 3.2 | **Add the database baseline:** `db baseline save` and `reset`, used automatically for resets on storage without snapshots. A reset re-applies the `integration` role's per-database setting, which the copy drops. |
 | 3.3 | **Manage instances:** `instance add`, `remove` and `upgrade`, following upstream's rules. |
 | 3.4 | **Add the extras:** `api token`, and loading your own dump from a file on the PVE host, copied over SSH with the lab key. |
@@ -739,7 +736,7 @@ Estimates assume one experienced bash, Ansible and Proxmox developer. Each phase
 | # | Scenario | When it runs |
 |---|---|---|
 | S1 | Default build: nginx, Munin, Glowroot, self-signed TLS, 2.43 with Sierra Leone data and LAN database access | Every PR that touches the VM script, the first-boot script or `dhis2-stack` |
-| S2 | Lab cycle: S1, then a baseline, a data change through the API, a reset (with and without RAM) and a check. Also a database baseline reset. | Every PR that touches lab features |
+| S2 | Lab cycle: S1, then a baseline, a data change through the API, a reset (with and without RAM) and a check, including the guest clock after the RAM rollback. Also a database baseline reset. | Every PR that touches lab features |
 | S3 | Several versions in one VM: 2.41 and 2.43 | Each upstream release |
 | S4 | Template, then a linked clone with a new IP, passing the acceptance checks. Also a clone made with Proxmox's own Clone, and a full clone from a snapshot. | Weekly, and PRs that touch cloning |
 | S5 | OpenResty with CrowdSec, Grafana with Loki, and alerting | Each upstream release |

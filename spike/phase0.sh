@@ -1030,11 +1030,14 @@ cmd_create() {
   push_helpers "$IP"
   info "Waiting for cloud-init, then checking the VM's network"
   check_vm_network
-  info "Installing the guest agent"
+  info "Installing the guest agent, and hwclock so that it can set the guest clock"
+  # The guest agent refuses guest-set-time without /sbin/hwclock, which Ubuntu
+  # 24.04 ships in util-linux-extra rather than in the cloud image. Without it,
+  # Proxmox's sync-time-on-resume silently does nothing.
   if ! vssh "$IP" 'set -e
     export DEBIAN_FRONTEND=noninteractive
     apt-get -o DPkg::Lock::Timeout=600 -yq update >/dev/null
-    apt-get -o DPkg::Lock::Timeout=600 -yq install qemu-guest-agent >/dev/null
+    apt-get -o DPkg::Lock::Timeout=600 -yq install qemu-guest-agent util-linux-extra >/dev/null
     systemctl start qemu-guest-agent'; then
     record 0.1 "guest agent installed" FAIL "apt-get or systemctl failed in the VM"
     die "Could not install qemu-guest-agent in the VM; see the output above."
@@ -1439,7 +1442,7 @@ cmd_seed() {
 # --- 0.5 reset-test -------------------------------------------------------------------------------
 
 reset_snapshot() {
-  local mode=$1 name label what t0 t_rb marker n off
+  local mode=$1 name label what t0 t_rb marker n off rb_out hw
   case $mode in
     no) name=spike-base label="snapshot reset (no RAM)" what="without RAM" ;;
     ram) name=spike-ram label="snapshot reset (RAM)" what="with RAM" ;;
@@ -1448,6 +1451,18 @@ reset_snapshot() {
   esac
   if grep -qw "$name" <<<"$(qm listsnapshot "$VMID" 2>/dev/null)"; then
     qm delsnapshot "$VMID" "$name" >/dev/null
+  fi
+  if [[ $mode == ram-sync ]]; then
+    # VMs from older kit versions lack hwclock. The agent caches its check for
+    # hwclock, so restart it after installing.
+    if ! vssh "$IP" 'test -x /sbin/hwclock || { export DEBIAN_FRONTEND=noninteractive
+      apt-get -o DPkg::Lock::Timeout=600 -yq install util-linux-extra >/dev/null && systemctl restart qemu-guest-agent; }'; then
+      record 0.5 "$label" FAIL "could not install util-linux-extra (hwclock) in the VM"
+      return 0
+    fi
+    wait_agent "$VMID" 60 || true
+    hw=$(vssh "$IP" 'test -x /sbin/hwclock && echo yes || echo no' 2>/dev/null || echo unknown)
+    record 0.5 "hwclock in the guest" INFO "$hw" "the guest agent refuses guest-set-time without /sbin/hwclock"
   fi
   # A rollback restores the VM config saved in the snapshot, so the clock sync
   # setting has to be in place before the snapshot is taken.
@@ -1478,11 +1493,21 @@ reset_snapshot() {
   fi
   t0=$(now)
   if [[ $mode != no ]]; then
-    qm rollback "$VMID" "$name" >/dev/null
+    rb_out=$(qm rollback "$VMID" "$name" 2>&1) || {
+      record 0.5 "$label" FAIL "qm rollback failed" "$(tail -n 1 <<<"$rb_out")"
+      return 0
+    }
   else
-    qm rollback "$VMID" "$name" --start 1 >/dev/null
+    rb_out=$(qm rollback "$VMID" "$name" --start 1 2>&1) || {
+      record 0.5 "$label" FAIL "qm rollback failed" "$(tail -n 1 <<<"$rb_out")"
+      return 0
+    }
   fi
   t_rb=$(($(now) - t0))
+  # Keep anything Proxmox says about the clock sync or the guest agent
+  if [[ $mode != no ]] && grep -qiE 'time|agent' <<<"$rb_out"; then
+    record 0.5 "qm rollback output: ${label}" INFO "$(grep -iE 'time|agent' <<<"$rb_out" | head -n 3 | tr '\n' ' ' | cut -c1-300)"
+  fi
   if ! vm_running "$VMID"; then
     qm start "$VMID" >/dev/null
   fi

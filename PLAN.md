@@ -1,10 +1,12 @@
 # DHIS2 on Proxmox VE, the community-scripts way
 
-**Feasibility study and implementation plan (revision 3)**
+**Feasibility study and implementation plan (revision 4)**
 
 > **Goal:** a script that feels like a [community-scripts](https://community-scripts.org/) one-liner on your Proxmox server, gives you everything [dhis2-server-tools](https://github.com/dhis2/dhis2-server-tools) does and keeps benefiting from its updates. It should also make DHIS2 environments for integration testing quick to create, reset and remove.
 >
 > **Revision 3 (21 Dec 2026)** adds your second round of answers ([what changed](#what-changed-since-revision-1)). As in revision 2, the appliance VM ("Mode B" in revision 1) is the design. Testing integrations against the DHIS2 database and API comes first, and production use may follow.
+>
+> **Revision 4 (23 Dec 2026)** makes the default a true one-liner. It asks nothing except which storage to use, and anything else is a variable on the one-liner.
 >
 > **Phase 0 is done, and the verdict is go.** Timings in this plan are now the measured ones ([results](spike/RESULTS.md)).
 >
@@ -59,12 +61,13 @@ Three pieces sit around it:
 | Design | Appliance VM: one VM runs all the services | The only committed design. The native per-container design is deferred ([Appendix C](#appendix-c-deferred-native-lxc-design)). |
 | First use | Integration testing against the database and API, with environments created and removed often. Production may follow. | Adds the testing workflow ([§5](#5-integration-testing-workflow)) and, later, a production profile (Phase 6). |
 | Where it lives | Your own GitHub repository | The scripts load the community-scripts engine at a pinned commit. There's no submission process. |
+| One-liner | The default run is a one-liner, as in community scripts | Default mode asks nothing except, when there's a choice, which storage to use. The VMID, name and address are worked out automatically. Anything else is a variable on the one-liner ([§8.1](#81-creating-a-vm), [§8.6](#86-unattended-creation)). |
 | Exposure | LAN by default. Later, a Cloudflare tunnel run from inside each VM and pointed at the web server. | LAN-only defaults. `dhis2-stack expose` adds the tunnel, and LAN access keeps working ([§6](#6-external-access-later)). |
-| Addressing | Static IP from a pool, with DHCP as an option | Set through cloud-init from a pool you define once ([§4.4](#44-networking-and-addresses)). |
+| Addressing | DHCP by default, as in community scripts; a static address when you pass one | Nothing is asked: the summary shows the address the VM got. `var_dhis2_ip=<address>/<prefix>` on the one-liner sets a static one, and `var_dhis2_ip_pool` takes the first free address in a range ([§4.4](#44-networking-and-addresses)). |
 | VM size | 4 vCPU, 12 GB RAM and an 80 GB disk by default, changeable as in other community scripts | Advanced asks for each one separately, and memory tuning follows ([§4.2](#42-vm-specification-and-sizes)). |
 | Demo data | Sierra Leone by default, with an easy way to leave it out | Default mode stays question-free. Choose `none` in Advanced or set `var_dhis2_seed=none` ([§5.3](#53-seed-data)). |
 | Database access | From the LAN only, with the same rights as DHIS2's own database user | An `integration` role with owner rights, over SSL ([§5.4](#54-access-for-integration-tests)). |
-| Storage | Not all your storage supports snapshots | Resets fall back to a database baseline, and clones become full copies ([§4.5](#45-storage)). |
+| Storage | Chosen from a menu on each run, usually the storage with the most free space. Not all of it supports snapshots. | The engine's storage menu shows each storage's type and free space, with the most free space preselected, and `VM_STORAGE` skips it. Without snapshot support, resets fall back to a database baseline and clones become full copies ([§4.5](#45-storage)). |
 | Templates | Proxmox's own Convert to template is fine too | Every VM is safe to clone, whichever tool makes the template or clone ([§5.2](#52-creating-environments)). |
 | Trusted HTTPS | Optional | Off until you run `dhis2-lab lab-ca init` ([§5.4](#54-access-for-integration-tests)). |
 | Proxmox | Always the latest version | Targets PVE 9.3. CI tests each new release, and the script doesn't block newer 9.x releases ([§7.6](#76-engine-pin-and-new-proxmox-releases)). |
@@ -93,6 +96,11 @@ Three pieces sit around it:
 - **The guest clock** is corrected by Proxmox after a RAM rollback, through `sync-time-on-resume`. This only works with `hwclock` in the VM, so every VM gets `util-linux-extra` ([§3.3](#33-proxmox-ve-93)).
 - **Restores and baseline resets** re-apply the `integration` role's setting, which is dropped with the database (Phases 2.3 and 3.2).
 
+**Revision 4**
+
+- **The default run is a one-liner.** The first-run questions (address pool, VMID range and SSH key) are gone. A default run asks only which storage to use, and only when there's a choice. The storage with the most free space is preselected. The VMID is the next free one and the address comes from DHCP. Anything else, such as a static address, a VMID or the storage, is a variable on the one-liner ([§8.1](#81-creating-a-vm), [§8.6](#86-unattended-creation)).
+- **Addresses** come from DHCP unless you pass one. An address range exported in the host's shell profile gives every new VM a static address without typing one ([§4.4](#44-networking-and-addresses)).
+
 ### What Phase 0 confirmed
 
 Phase 0 ran the appliance VM on PVE 9.3.1, and every exit criterion was met ([results](spike/RESULTS.md)):
@@ -117,13 +125,13 @@ A follow-up run settled how Phase 2.4 opens the database: an extra port on upstr
 
 | # | Requirement | How the plan meets it |
 |---|---|---|
-| R1 | Works like a community script | It's built on the engine's VM toolkit: the same wizard style, Default and Advanced modes (including changing vCPU, RAM and disk), unattended runs and summary. |
+| R1 | Works like a community script | It's built on the engine's VM toolkit: the same wizard style, Default and Advanced modes (including changing vCPU, RAM and disk), unattended runs and summary. The default run is a one-liner that asks only which storage to use. |
 | R2 | Same capabilities as dhis2-server-tools | Upstream's playbooks run unmodified in their default mode, so parity is 100%. |
 | R3 | Benefits from upstream updates | New VMs always get the latest tested upstream release. Templates and long-lived VMs update through a *tested*, *latest* or *pinned* channel, with a snapshot or backup to roll back to ([§7](#7-staying-current-with-upstream)). |
-| R4 | Repeated creation and clean teardown, on any storage | Saved lab defaults, automatic IP and VMID allocation, golden templates and clones, resets by snapshot or database baseline, `destroy` and `prune` ([§5](#5-integration-testing-workflow)) |
+| R4 | Repeated creation and clean teardown, on any storage | An automatic VMID and address, golden templates and clones, resets by snapshot or database baseline, `destroy` and `prune` ([§5](#5-integration-testing-workflow)) |
 | R5 | Integration tests against the database and API | Optional demo data, a PostgreSQL role with DHIS2's own rights reachable from your LAN, connection details as JSON for test harnesses, and optional trusted HTTPS ([§5.3](#53-seed-data), [§5.4](#54-access-for-integration-tests)) |
 | R6 | LAN by default, external access later | Nothing is published beyond your LAN until you run `dhis2-stack expose`. A Cloudflare tunnel then runs from inside the VM and points at the web server ([§6](#6-external-access-later)). |
-| R7 | Static IP | A cloud-init static address from your lab pool, with DHCP as an option ([§4.4](#44-networking-and-addresses)) |
+| R7 | Static IP when wanted | DHCP by default, and a static cloud-init address passed on the one-liner (`var_dhis2_ip`) or taken from a range (`var_dhis2_ip_pool`) ([§4.4](#44-networking-and-addresses)) |
 | R8 | Latest Proxmox VE | A PVE 9.3 baseline, canary CI on each new release, and a workaround for the engine's version gate ([§7.6](#76-engine-pin-and-new-proxmox-releases)) |
 | R9 | Production use later | A production profile with autostart, deletion protection, a Proxmox backup job, no database exposure and secret rotation (Phase 6) |
 
@@ -137,7 +145,7 @@ A follow-up run settled how Phase 2.4 opens the database: an extra port on upstr
 |---|---|---|
 | Default architecture | A single server running LXD containers (`ansible_connection=lxd`) on an internal bridge: `proxy` (172.19.2.2), `postgres` (172.19.2.20), `monitor` (172.19.2.30) and one container per DHIS2 instance, such as `dhis` (172.19.2.11). | One VM holds one complete stack, exactly as upstream intends. |
 | Entry point | `deploy/deploy.sh` installs Ansible if needed, refuses to run unless ufw is active, then runs `ansible-playbook dhis2.yml`. | The VM's first boot enables ufw (with SSH rate-limited), writes the inventory and runs `deploy.sh` unmodified. |
-| Publishing | The playbook creates an LXD network forward on the host's default IPv4 address, sending ports 80 and 443 to the proxy container. | DHIS2 is served on the VM's static IP. A clone with a new IP needs the forward re-created ([§5.2](#52-creating-environments)). |
+| Publishing | The playbook creates an LXD network forward on the host's default IPv4 address, sending ports 80 and 443 to the proxy container. | DHIS2 is served on the VM's IP. A clone with a new IP needs the forward re-created ([§5.2](#52-creating-environments)). |
 | Host helpers | LXD mode installs `dhis2-restoredb`, `dhis2-deploy-war`, `dhis2-logview`, `dhis2-dbactivity` and the daily `dhis2-backup` on the host. | Every VM gets them. `dhis2-stack` wraps them rather than replacing them. |
 | Several versions | Each instance's container OS follows its DHIS2 version. Versions before 2.42 get Ubuntu 22.04 with Tomcat 9, and 2.42 and later get 24.04 with Tomcat 10. With `dhis2_auto_upgrade`, upstream rebuilds a container when an upgrade needs a newer OS. | Several DHIS2 versions can run side by side in one VM, and major upgrades work as upstream designed. |
 | Version list | Resolved live from `releases.dhis2.org/v1/versions/stable.json`. `2.43` means the latest 43.x patch. | The wizard lists versions from the same source. |
@@ -155,8 +163,11 @@ A follow-up run settled how Phase 2.4 opens the database: an extra port on upstr
 |---|---|---|
 | VM helpers | `pve/vm-core.func` and `vm/common.func` provide cloud image download with checksum and cache, `vm_customize`, `vm_firstboot_unit`, guest-agent helpers (`vm_guest_exec` and `vm_wait_for_ip`), `vm_wait_http` and summary helpers. `vm/netbird-server.sh` is a close template. | The VM script is mostly assembly. |
 | Static IP | Cloud-init static addressing through `CLOUDINIT_NETWORK_MODE=static`, `CLOUDINIT_IP`, `CLOUDINIT_GW` and `CLOUDINIT_DNS`, applied with `qm set --ipconfig0`. | Used as is. |
+| VMID | `get_valid_nextid` returns the next free VMID, and the Advanced prompt refuses an ID that's in use. | Default runs take the next free ID, and `VM_VMID` sets one. |
+| Storage menu | `vm_select_storage` lists every storage that can hold VM disks, with its type and free space. It chooses by itself when there's only one, and takes a preselected `STORAGE` without asking. | Default runs ask only this. The script builds the same menu with the storage that has the most free space preselected, then hands the choice to `vm_select_storage`. |
+| DHCP addresses | `vm_wait_for_ip` reads the VM's address through the guest agent, matched by its MAC. | The summary shows a DHCP address. Phase 0's probe VM got and reported one this way. |
 | Unattended runs | `VM_UNATTENDED=1` takes the script's defaults and applies overrides such as `VM_VMID`, `VM_HOSTNAME`, `VM_CORES`, `VM_RAM`, `VM_DISK_SIZE`, `VM_BRIDGE`, `VM_VLAN` and `VM_STORAGE`. | Creation is scriptable. DHIS2 options use `var_dhis2_*` variables. |
-| Free IPs | The container wizard can pick a free address from a range by pinging each one (`resolve_ip_from_range`). | The lab allocator uses the same idea, but also checks Proxmox guest configs, because a stopped VM doesn't answer pings. |
+| Free IPs | The container wizard can pick a free address from a range by pinging each one (`resolve_ip_from_range`). | `var_dhis2_ip_pool` uses the same idea, but also checks Proxmox guest configs, because a stopped VM doesn't answer pings. |
 | Version gate | `pve_check` accepts PVE 8.0 to 8.9 and 9.0 to 9.3 and refuses anything newer. | With a pinned engine, a new PVE release would block the script, so the script relaxes this check ([§7.6](#76-engine-pin-and-new-proxmox-releases)). |
 | Own repository | Scripts run from any repository (`COMMUNITY_SCRIPTS_URL` and `COMMUNITY_SCRIPTS_CORE_URL`). Unofficial sources show a one-time notice. You can turn off telemetry in `/usr/local/community-scripts/diagnostics`. | Works out of the box. |
 
@@ -188,7 +199,7 @@ flowchart LR
     subgraph lan["Your LAN"]
         client["Integration solution,<br/>test runner or browser"]
     end
-    subgraph vm["DHIS2 VM (Ubuntu 24.04, static IP)"]
+    subgraph vm["DHIS2 VM (Ubuntu 24.04, LAN IP)"]
         direction LR
         host["VM host OS<br/>ufw + LXD port forward<br/>dhis2-server-tools at a release tag<br/>dhis2-stack + secrets"]
         subgraph lxd["LXD bridge lxdbr1 (172.19.2.0/24)"]
@@ -213,7 +224,7 @@ Everything inside the VM is upstream's standard layout. The wrapper adds only th
 ### 4.2 VM specification and sizes
 
 - **Image and hardware.** Ubuntu 24.04 LTS cloud image (amd64), q35 with OVMF (UEFI), CPU type `host`, VirtIO SCSI and qemu-guest-agent.
-- **Cloud-init.** A static IPv4 address, your SSH key and `--ciupgrade 0`.
+- **Cloud-init.** A DHCP or static IPv4 address, SSH keys and `--ciupgrade 0`.
 - **Organisation.** Tags `dhis2;dhis2-lab` (or `dhis2-prod`), plus one per DHIS2 version, such as `dhis2-v43`. Lab VMs join the pool `dhis2-lab`, and production VMs the pool `dhis2-prod`.
 - **Autostart.** Off for lab VMs, so a host reboot doesn't start every test environment. On for production.
 
@@ -242,10 +253,13 @@ After you change a VM's RAM, `dhis2-stack retune` recalculates the values. It de
 
 ### 4.4 Networking and addresses
 
-- **Lab defaults.** On the first run you set the bridge, VLAN, subnet, gateway, DNS, an **address pool** (for example 20 addresses outside your DHCP range) and **VMID ranges** (suggested: 8100 to 8199 for lab VMs and 8900 to 8999 for templates). They're saved in `/usr/local/community-scripts/defaults/dhis2-vm.vars`.
-- **Allocation.** Each new VM is offered the first pool address that no Proxmox guest config uses (running or stopped, VM or container) and that doesn't answer ping or ARP. You can override it.
-- **Why static rather than DHCP.** Integration configs and tunnel settings need an address that doesn't change. Each new VM also gets a new MAC address, so a stable DHCP address would need a new router reservation every time. A pool avoids both.
-- **DHCP as an option.** Choose `dhcp` in Advanced, or set `var_dhis2_ip=dhcp`. It works best with a DHCP reservation. If the address changes, the VM re-creates its port forward at boot, but anything configured with the old address needs updating.
+- **Nothing to answer.** As in other community scripts, a default run works the network settings out. It uses the bridge `vmbr0` with no VLAN, and the address comes from DHCP. The script reads the address back through the guest agent and shows it in the summary and in `dhis2-lab info`.
+- **A static address on the one-liner.** `var_dhis2_ip=192.168.1.161/24` sets one, and Advanced asks too. The gateway and DNS servers default to the host's own on that bridge, and `var_dhis2_gw` and `var_dhis2_dns` override them. The script refuses an address that any Proxmox guest config uses (running or stopped, VM or container), or that answers ping or ARP.
+- **A range for repeated builds.** `var_dhis2_ip_pool=192.168.1.160-192.168.1.189` takes the first free address in the range, with the same checks. Keep the range outside your DHCP server's.
+
+  Community scripts read their variables from the environment. So if you export the range once in the host's shell profile, every later one-liner gets a static address without typing one.
+- **DHCP trade-offs.** Each new VM, clones included, gets a new MAC address and so a new lease. That suits throwaway test VMs. When integration configs need an address that doesn't change, pass one, use a range, or reserve the lease in your router. If the address changes, the VM re-creates its port forward at boot.
+- **VMIDs.** The next free ID, as in other community scripts. `VM_VMID` sets one, and `dhis2-lab template create --vmid` does the same for templates.
 - **Published on the VM's IP:**
   - 443 for DHIS2, Glowroot and Munin (port 80 redirects to it)
   - 22 for SSH, key only
@@ -257,7 +271,8 @@ After you change a VM's RAM, `dhis2-stack retune` recalculates the values. It de
 
 ### 4.5 Storage
 
-- **Any storage works.** Storage with snapshot support ([§3.3](#33-proxmox-ve-93)) adds snapshot resets and linked clones. The script checks the storage you choose. Without snapshot support:
+- **Choosing.** By default the script shows the engine's storage menu, as other community scripts do. It lists each storage that can hold VM disks, with its type and free space, and preselects the one with the most free space. With only one such storage there's nothing to ask. `VM_STORAGE=<storage>` on the one-liner skips the menu. An unattended run without it takes the storage with the most free space. The script then says whether that storage supports snapshots, and warns when it's short of space.
+- **Any storage works.** Storage with snapshot support ([§3.3](#33-proxmox-ve-93)) adds snapshot resets and linked clones. Without snapshot support:
   - resets use the database baseline instead ([§5.5](#55-resetting-to-a-known-state))
   - clones from templates and copies of VMs are full copies, which take longer and use more space
   - everything else works the same
@@ -267,7 +282,7 @@ After you change a VM's RAM, `dhis2-stack retune` recalculates the values. It de
 ### 4.6 Security
 
 - **Exposure.** LAN only by default. Nothing is published externally until you run `dhis2-stack expose`.
-- **SSH.** Your public key is added through cloud-init. With the engine's key-only option, password login is turned off. The host tool adds its own lab key for file transfers.
+- **SSH.** Nothing is asked. The host's own `/root/.ssh/authorized_keys` is added through cloud-init if it exists. `CLOUDINIT_SSH_KEYS=<file>` on the one-liner, or the engine's Advanced prompt, adds other keys. With the engine's key-only option, password login is turned off. The host tool creates its own lab key the first time it needs one and adds it to every VM, for file transfers.
 - **Secrets.** They stay inside each VM, with mode 0600: upstream's in `/opt/ansible/secrets/` and the wrapper's in `/etc/dhis2-stack/secrets/`. The host tool reads them through the guest agent only when you ask (`--secrets`).
 - **Database access.** A dedicated role, `integration`, has the same rights as DHIS2's own database user. It's a member of each instance's owner role and its sessions act as that role, so anything it creates belongs to DHIS2's user. Read-only (`pg_read_all_data`) and read-write (adding `pg_write_all_data`) are options. It only accepts connections from your LAN subnet, over SSL (`hostssl`) with `scram-sha-256`. Because it can change anything, keep a baseline to reset to ([§5.5](#55-resetting-to-a-known-state)).
 - **Known defaults.** DHIS2 (`admin`/`district`, plus the demo database's users) and Glowroot (upstream's fixed hash) keep their defaults. That's acceptable in a LAN lab, and the guardrails in [§6.3](#63-guardrails) apply before any exposure. Munin's password is randomised.
@@ -384,7 +399,7 @@ Use one VM per version to keep tests isolated, and a multi-instance VM to compar
 - **Destroy.** `dhis2-lab destroy <vmid…>` stops the VM, then runs `qm destroy --purge --destroy-unreferenced-disks`. That removes its disks, snapshots and cloud-init drive, its firewall rules, and its entries in backup, replication and HA jobs. It asks for confirmation unless you add `--yes`.
 - **Expiry.** `--expires 14d` on `create` or `clone` adds a tag such as `dhis2-exp-20270104`. `dhis2-lab prune --expired` (or `--older-than 14d`, or `--stopped`) lists matching VMs and destroys them after you confirm. Templates and production VMs are never pruned.
 - **Templates.** `dhis2-lab template list` marks outdated templates. `dhis2-lab template prune --keep 2` removes older ones once no linked clones depend on them.
-- **Host leftovers.** Only the cloud image cache (`dhis2-lab cache clear`), the lab defaults file, the lab CA if you created one, and the installed `dhis2-lab` command stay on the host.
+- **Host leftovers.** Only the cloud image cache (`dhis2-lab cache clear`), the lab SSH key, the lab CA if you created one, and the installed `dhis2-lab` command stay on the host.
 - **Tunnels.** If a VM was published through a named Cloudflare tunnel, `destroy` reminds you to remove the tunnel's DNS record, because it can't reach your Cloudflare account.
 
 ### 5.8 Automation
@@ -511,22 +526,31 @@ bash -c "$(curl -fsSL https://raw.githubusercontent.com/<you>/dhis2-proxmox/main
 ```
 
 1. The banner appears, followed by a one-time notice that this isn't an official community-scripts repository.
-2. **On the first run only**, you enter the lab defaults: bridge, VLAN, subnet, gateway, DNS, address pool, VMID range and SSH key. They're saved for later runs.
-3. You choose Default or Advanced. **Default asks nothing more.** It uses the next free IP and VMID, the Lab size, the latest DHIS2, Sierra Leone data, LAN database access and a baseline. To skip the demo data, choose Advanced or start the one-liner with `var_dhis2_seed=none`.
-4. The VM is created and boots in under a minute. On the first run, downloading the cloud image adds about 2 minutes.
-5. DHIS2 is built inside the VM, with progress streamed to your console. That takes about 11 minutes with the demo data, or 16 with analytics. It's safe to close the console, and `dhis2-lab watch <vmid>` picks up the progress again.
-6. A summary appears ([§8.3](#83-summary-example)).
+2. You choose Default or Advanced, as in other community scripts. **Default asks nothing more, except which storage to use when more than one can hold the VM's disks.** That menu shows each storage's type and free space, with the most free space preselected. Default uses the next free VMID, a DHCP address, the Lab size, the latest DHIS2, Sierra Leone data, LAN database access and a baseline.
+3. The VM is created and boots in under a minute. The first time on a host, downloading the cloud image adds about 2 minutes.
+4. DHIS2 is built inside the VM, with progress streamed to your console. That takes about 11 minutes with the demo data, or 16 with analytics. It's safe to close the console, and `dhis2-lab watch <vmid>` picks up the progress again.
+5. A summary appears, with the address the VM got ([§8.3](#83-summary-example)).
+
+Anything Default works out can be set on the one-liner instead, for example a static address and a VMID ([§8.6](#86-unattended-creation)):
+
+```bash
+var_dhis2_ip=192.168.1.161/24 VM_VMID=8190 bash -c "$(curl -fsSL https://raw.githubusercontent.com/<you>/dhis2-proxmox/main/vm/dhis2-vm.sh)"
+```
+
+To skip the demo data, choose Advanced or start the one-liner with `var_dhis2_seed=none`.
 
 ### 8.2 Advanced questions
 
 | Question | Default |
 |---|---|
+| VMID | The next free ID |
 | Name | `dhis2-<version>-<nn>`, for example `dhis2-43-01` |
-| IP address | The next free address in your pool, or `dhcp` |
+| Address | DHCP, or a static address and prefix (the gateway and DNS default to the host's) |
+| Bridge and VLAN | `vmbr0`, no VLAN |
 | vCPU | 4 |
 | RAM | 12 GB |
 | Disk | 80 GB |
-| Storage | From your lab defaults |
+| Storage | The storage menu, with the most free space preselected |
 | DHIS2 version | The latest supported (2.43 today), listed live from releases.dhis2.org |
 | Instances | One, named `dhis`. You can add more, each with its own version. |
 | Seed data | Sierra Leone demo (or none, Climate, or your own dump) |
@@ -547,6 +571,7 @@ bash -c "$(curl -fsSL https://raw.githubusercontent.com/<you>/dhis2-proxmox/main
 ```text
  ✔ DHIS2 VM ready: dhis2-43-01 (VMID 8101) at 192.168.10.201
 
+   Address      DHCP lease on vmbr0, MAC BC:24:11:5E:01:9A (reserve it to keep this address)
    DHIS2        https://192.168.10.201/dhis           admin / district
    API          https://192.168.10.201/dhis/api
    PostgreSQL   host=192.168.10.201 port=5432 dbname=dhis user=integration sslmode=require
@@ -601,14 +626,32 @@ Run it as a menu through a one-liner, or install it with `dhis2-lab install` and
 
 ### 8.6 Unattended creation
 
+Every question has a variable, so a run that asks nothing at all is still a one-liner:
+
 ```bash
-VM_UNATTENDED=1 VM_HOSTNAME=dhis2-43-ci \
+VM_UNATTENDED=1 VM_HOSTNAME=dhis2-43-ci VM_STORAGE=local-lvm \
 var_dhis2_version=2.43 var_dhis2_seed=sierra-leone \
 var_dhis2_ip=192.168.10.215/24 var_dhis2_expires=1d \
 bash -c "$(curl -fsSL https://raw.githubusercontent.com/<you>/dhis2-proxmox/main/vm/dhis2-vm.sh)"
 ```
 
-Leave out `var_dhis2_ip` to take the next free address from your saved pool, or set it to `dhcp`. The gateway, bridge and other network settings come from your lab defaults. To change the size, add `VM_CORES`, `VM_RAM` (in MiB) or `VM_DISK_SIZE`, for example `VM_CORES=6 VM_RAM=20480 VM_DISK_SIZE=120G`.
+| Variable | Default | What it sets |
+|---|---|---|
+| `VM_UNATTENDED=1` | Off | Skips every question, including the storage menu |
+| `VM_VMID` | The next free ID | The VMID |
+| `VM_HOSTNAME` | `dhis2-<version>-<nn>` | The name |
+| `VM_STORAGE` | The menu; unattended, the storage with the most free space | Where the VM's disks go |
+| `VM_BRIDGE` and `VM_VLAN` | `vmbr0`, no VLAN | The network |
+| `VM_CORES`, `VM_RAM` (in MiB) and `VM_DISK_SIZE` | 4, 12288 and 80G | The size |
+| `var_dhis2_ip` | `dhcp` | A static address, such as `192.168.10.215/24` |
+| `var_dhis2_gw` and `var_dhis2_dns` | The host's | The gateway and DNS servers for a static address |
+| `var_dhis2_ip_pool` | None | A range to take the first free static address from |
+| `var_dhis2_version` | The latest supported | The DHIS2 version |
+| `var_dhis2_seed` | `sierra-leone` | The demo data, or `none` |
+| `var_dhis2_expires` | None | An expiry, such as `1d` |
+| `CLOUDINIT_SSH_KEYS` | The host's `/root/.ssh/authorized_keys` | A file of SSH public keys for the VM |
+
+Variables exported in the host's shell profile apply to every run, which suits settings you always want, such as `var_dhis2_ip_pool`.
 
 ---
 
@@ -640,7 +683,7 @@ Estimates assume one experienced bash, Ansible and Proxmox developer. Each phase
 | 1.1 | **Set up the repo:** the scaffold ([§14](#14-repository-layout)), an MIT licence (upstream is BSD-3-Clause and isn't vendored), README and CONTRIBUTING. CI runs shellcheck, shfmt, ruff, pytest and yamllint. |
 | 1.2 | **Define `stack.yml`:** a JSON Schema, a loader, and validation messages that say how to fix each problem. |
 | 1.3 | **Build the inventory renderer** in Python 3.12, using the standard library plus `python3-yaml`. Starting from the tag's `hosts.template`, it replaces `[instances]`, sets only the `[all:vars]` keys you chose and keeps everything else verbatim. It moves the internal network if it overlaps your LAN, writes `host_vars/<host>/10-dhis2-stack.yml` and never touches `90-local.yml`. Golden-file tests cover the last three upstream releases. |
-| 1.4 | **Write the supporting modules,** with tests: memory sizing ([§4.3](#43-memory-inside-the-vm)), IP and VMID allocation ([§4.4](#44-networking-and-addresses)), name validation, the DHIS2 version list and the demo database lookup. |
+| 1.4 | **Write the supporting modules,** with tests: memory sizing ([§4.3](#43-memory-inside-the-vm)), static address checks and range allocation ([§4.4](#44-networking-and-addresses)), storage ranking by free space ([§4.5](#45-storage)), name allocation, the DHIS2 version list and the demo database lookup. |
 | 1.5 | **Create the `dhis2-stack` CLI skeleton:** `render`, `deploy`, `status` and `info`, logging to `/var/log/dhis2-stack/`. |
 
 - **Exit criteria:** the tests pass, and rendered inventories pass `ansible-playbook --syntax-check` against v1.15.1.
@@ -649,14 +692,15 @@ Estimates assume one experienced bash, Ansible and Proxmox developer. Each phase
 
 | # | Task |
 |---|---|
-| 2.1 | **Write `vm/dhis2-vm.sh`.** In order, it: <ul><li>loads the pinned engine and replaces `pve_check` ([§7.6](#76-engine-pin-and-new-proxmox-releases)).</li><li>asks for the lab defaults on the first run, then runs the Default or Advanced wizard. Advanced uses the engine's standard vCPU, RAM and disk prompts, and offers `none` for demo data and `dhcp` for the address.</li><li>allocates the IP and VMID.</li><li>downloads (or reuses) and verifies the cloud image.</li><li>adds the guest agent, `util-linux-extra` and base packages with `vm_customize`. The agent needs that package's `hwclock` to set the clock. It then uploads `stack.yml` and the first-boot script, and registers the script with `vm_firstboot_unit`.</li><li>creates the VM with its tags, pool, autostart setting and `--ciupgrade 0`, and sets the static IP and SSH key. The engine turns `ciupgrade` back on and applies extra tags only in `set_description`, so the script resets `ciupgrade` after `vm_provision` and calls `_vm_apply_tags` (both verified in Phase 0). The guest agent gets `sync-time-on-resume=1`, so Proxmox corrects the clock after a RAM rollback.</li><li>starts the VM, follows progress through the guest agent, waits with `vm_wait_http` and prints the summary.</li></ul> |
+| 2.1 | **Write `vm/dhis2-vm.sh`.** In order, it: <ul><li>loads the pinned engine and replaces `pve_check` ([§7.6](#76-engine-pin-and-new-proxmox-releases)).</li><li>runs the engine's Default or Advanced wizard. Default asks nothing more. Advanced uses the engine's standard VMID, vCPU, RAM, disk, bridge and VLAN prompts, then adds DHIS2's own: version, demo data, and a DHCP or static address.</li><li>works out the rest: the next free VMID (or `VM_VMID`), the name, and a DHCP address unless `var_dhis2_ip` or `var_dhis2_ip_pool` gives a static one, with the host's gateway and DNS.</li><li>shows the storage menu with the most free space preselected. The menu is skipped when there's only one storage, when `VM_STORAGE` is set, or in an unattended run, which takes the storage with the most free space. The script hands the choice to `vm_select_storage`, reports whether the storage supports snapshots, and warns when space is short.</li><li>downloads (or reuses) and verifies the cloud image.</li><li>adds the guest agent, `util-linux-extra` and base packages with `vm_customize`. The agent needs that package's `hwclock` to set the clock. It then uploads `stack.yml` and the first-boot script, and registers the script with `vm_firstboot_unit`.</li><li>creates the VM with its tags, pool, autostart setting and `--ciupgrade 0`, and sets its address and SSH keys. The engine turns `ciupgrade` back on and applies extra tags only in `set_description`, so the script resets `ciupgrade` after `vm_provision` and calls `_vm_apply_tags` (both verified in Phase 0). The guest agent gets `sync-time-on-resume=1`, so Proxmox corrects the clock after a RAM rollback.</li><li>starts the VM, follows progress through the guest agent, waits with `vm_wait_http` and prints the summary, with the address read back through the guest agent.</li></ul> |
 | 2.2 | **Write the first-boot script,** which runs in the VM. It waits for the network, sets ufw to `limit 22` and enables it, installs the `dhis2-stack` release and checks out the toolkit tag. It then writes the inventory and runs `deploy.sh` from a systemd unit. The unit sets `USER` and the inventory is pre-written with mode 0600, because `deploy.sh` relies on both. It also waits for DHIS2 to answer, because upstream restarts Tomcat without waiting. It finishes with completion markers and a MOTD. The `limit` rule refuses a sixth new SSH connection within 30 seconds, so the first-boot script also lets the Proxmox host's address through ahead of it; otherwise `dhis2-lab` must reuse connections or use the guest agent (found in Phase 0). |
 | 2.3 | **Load data:** Sierra Leone, Climate or your own dump by URL, through `dhis2-restoredb`, plus the `.filestore` (unpacked into `/opt/dhis2/files`, owned by `tomcat`). A restore drops the `integration` role's per-database setting along with the database, so it's re-applied afterwards. |
 | 2.4 | **Open the database:** `db access on` and `off`, as a step the wrapper owns. It sets up the container ufw rule, the `pg_hba` line and the `integration` role, with owner rights by default. It forwards port 5432 from the LAN with an extra port on upstream's LXD forward, limited by ufw route rules. Phase 0 showed that this port survives `deploy.sh`. Re-identification copies every port of the forward to a clone's new address, although Phase 0 only saw it move ports 80 and 443. Upstream's DNAT recipe also works, and stays the fallback. |
 | 2.5 | **Report:** `status`, `info --json` and `logs`, plus a baseline (snapshot or database) when requested. |
 
 - **Exit criteria:**
-  - With defaults, one command produces a seeded DHIS2 VM that's reachable on the LAN through the API and PostgreSQL.
+  - The one-liner without variables produces a seeded DHIS2 VM that's reachable on the LAN through the API and PostgreSQL. With several storages it asks only which storage to use, and otherwise it asks nothing.
+  - An unattended run with variables asks nothing at all.
   - Re-running `dhis2-stack deploy` succeeds and database access keeps working.
   - Closing the console mid-build doesn't break anything.
 
@@ -735,7 +779,7 @@ Estimates assume one experienced bash, Ansible and Proxmox developer. Each phase
 
 | # | Scenario | When it runs |
 |---|---|---|
-| S1 | Default build: nginx, Munin, Glowroot, self-signed TLS, 2.43 with Sierra Leone data and LAN database access | Every PR that touches the VM script, the first-boot script or `dhis2-stack` |
+| S1 | Default build: nginx, Munin, Glowroot, self-signed TLS, 2.43 with Sierra Leone data, LAN database access and a DHCP address | Every PR that touches the VM script, the first-boot script or `dhis2-stack` |
 | S2 | Lab cycle: S1, then a baseline, a data change through the API, a reset (with and without RAM) and a check, including the guest clock after the RAM rollback. Also a database baseline reset. | Every PR that touches lab features |
 | S3 | Several versions in one VM: 2.41 and 2.43 | Each upstream release |
 | S4 | Template, then a linked clone with a new IP, passing the acceptance checks. Also a clone made with Proxmox's own Clone, and a full clone from a snapshot. | Weekly, and PRs that touch cloning |
@@ -744,7 +788,7 @@ Estimates assume one experienced bash, Ansible and Proxmox developer. Each phase
 | S7 | External access: `cloudflared` in the VM with a quick tunnel and `server_base_url` | Weekly, or by hand |
 | S8 | Teardown: `destroy` and `prune` leave no disks, snapshots or job entries | Every PR that touches `dhis2-lab` |
 | S9 | Storage without snapshots: a build, a database baseline reset and a full clone from a template | Weekly |
-| S10 | A build without demo data (`var_dhis2_seed=none`) and with a DHCP address | Weekly |
+| S10 | A build without demo data (`var_dhis2_seed=none`) and with a static address (`var_dhis2_ip`). Also an unattended run on a host with several storages, which takes the one with the most free space. | Weekly |
 
 **Acceptance checks**
 
@@ -787,12 +831,12 @@ If you work on this part-time, expect it to take proportionally longer. If fast 
 |---|---|---|---|
 | Fresh builds are slow (downloads, the first DHIS2 start and data loading) | Low | Medium | Phase 0 measured about 12 minutes with demo data. Golden templates and clones (about a minute), snapshot resets and host-side caches make it faster still. |
 | Several lab VMs exhaust the host's RAM or disk | Medium | Medium | Size presets, autostart off, expiry and `prune`, thin disks and KSM. A Lab VM used about 4 GB of its 12 GB in Phase 0, so smaller sizes in Advanced suit hosts short of RAM. |
-| IP address conflicts | Medium | Medium | The allocator checks every guest config as well as ping and ARP, and you confirm the address. |
+| IP address conflicts | Low | Medium | DHCP by default. A static address or range given on the one-liner is checked against every guest config, ping and ARP. |
 | Some storage can't snapshot or make linked clones | Certain, on some of your storage | Medium | Detected for each VM. Resets use the database baseline, and clones are full copies. |
 | Clones share secrets, the certificate and DHIS2's system ID | Certain, by design | Low for testing | Build production VMs fresh, or run `rotate-secrets`. |
 | A lab VM is exposed with default credentials | Medium | High | The `expose` guardrails. PostgreSQL is never published beyond the LAN. |
 | Tests damage a database through the LAN role, which has owner rights | Medium | Low for testing | Baselines and resets. Read-only access is one option away, and the role only works from your LAN. |
-| A changing DHCP address breaks integration configs | Only if you choose DHCP | Low | The VM re-creates its port forward at boot. Use a DHCP reservation, or a static address from the pool. |
+| A changing DHCP address breaks integration configs | Medium, as DHCP is the default | Low | Pass a static address or range on the one-liner, or reserve the lease. `dhis2-lab info` always shows the current address, and the VM re-creates its port forward at boot. |
 | A clone or second VM joins an existing tunnel | Low | Medium | Clones never inherit a tunnel, and each VM needs its own tunnel and token. |
 | Upstream LXD-mode changes break the wrapper's extras | Low to medium | Medium | Canary checks, the *tested* channel and small, separate extras |
 | Engine changes, or its PVE version gate, block runs | Medium | Medium | A pinned engine, the script's own version check and CI on the latest PVE |
@@ -809,8 +853,9 @@ All decisions are made, and [§1](#your-decisions) lists them. Nothing is open. 
 
 | Default | Value | How to change it |
 |---|---|---|
-| Lab address pool | 20 addresses outside your DHCP range | First-run lab defaults |
-| VMID ranges | 8100 to 8199 for lab VMs, 8900 to 8999 for templates | First-run lab defaults |
+| Address | DHCP | `var_dhis2_ip`, `var_dhis2_ip_pool`, or Advanced |
+| VMID | The next free ID | `VM_VMID`, or Advanced |
+| Storage | The storage menu, with the most free space preselected | `VM_STORAGE`, or another choice in the menu |
 | Size | 4 vCPU, 12 GB RAM and an 80 GB disk | Advanced, or `VM_CORES`, `VM_RAM` and `VM_DISK_SIZE` |
 | Demo data | Sierra Leone | Advanced, or `var_dhis2_seed` |
 | Database role rights | The same as DHIS2's own user | Advanced, or `dhis2-stack db access on --read` or `--write` |
@@ -892,8 +937,8 @@ toolkit:
 vm:
   vmid: 8101
   name: dhis2-43-01
-  ip: 192.168.10.201/24          # or dhcp
-  gateway: 192.168.10.1
+  ip: dhcp                       # or a static address, such as 192.168.10.201/24
+  gateway: ""                    # static addresses only; defaults to the host's
   lan_cidr: 192.168.10.0/24      # who may reach PostgreSQL when database access is on
   memory_mb: 12288
 lxd_network: 172.19.2.1/24       # upstream default; moved automatically if it overlaps your LAN

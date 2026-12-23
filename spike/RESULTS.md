@@ -10,20 +10,20 @@
 
 Builds, resets and clones were all faster than the plan assumed.
 
-The main run was on 22 December 2026, with a follow-up run on 23 December:
+The main run was on 22 December 2026, with follow-up runs on 23 December:
 
 - **Host:** Proxmox VE 9.3.1 (kernel 7.0.14), i9-12900H with 20 threads, 32 GB RAM, LVM-thin storage
 - **VM:** Ubuntu 24.04.5 cloud image 20261215, q35 with OVMF, 4 vCPU, 12 GB RAM, 80 GB disk
 - **Upstream:** dhis2-server-tools v1.15.1; DHIS2 2.43.3, plus 2.41.11 as a second instance
 - **Engine:** community-scripts core at `1f3cda418c0d`
-- **Kit:** [`phase0.sh`](README.md) at `86cba01`, and `4fa102e` for the follow-up run
+- **Kit:** [`phase0.sh`](README.md) at `86cba01`; `4fa102e` for the first follow-up run and `d6829ab` for the clock fix
 
 The first report counted 86 PASS, 5 FAIL, 3 WARN, 36 INFO and 3 SKIP. The kit's own checks caused all five FAILs and one WARN ([below](#checks-that-were-wrong)).
 
-After the follow-up run, the report counted 96 PASS, 2 FAIL, 4 WARN, 38 INFO and 3 SKIP:
+The final report, after the follow-up runs, counted 99 PASS, 2 FAIL, 3 WARN, 41 INFO and 3 SKIP:
 
 - **Left over from the first run:** the two FAILs and one WARN. They come from checks that have since been corrected but whose steps weren't run again.
-- **Real findings:** the other three WARNs. One is the duplicated DNAT jump ([Database access](#database-access)). The other two are the guest clock after a RAM rollback, with and without Proxmox's clock sync ([below](#guest-clock-after-a-ram-rollback)).
+- **Real findings:** the other two WARNs. One is the duplicated DNAT jump ([Database access](#database-access)). The other is the guest clock right after a RAM rollback with Proxmox's clock sync off, its default ([below](#guest-clock-after-a-ram-rollback)).
 
 ## Exit criteria
 
@@ -39,15 +39,15 @@ After the follow-up run, the report counted 96 PASS, 2 FAIL, 4 WARN, 38 INFO and
 
 | What | The plan assumed | Measured |
 |---|---|---|
-| New VM, up to SSH | About 2 minutes | 27 s (create 4 s, boot 23 s), plus 1m43s to download the cloud image the first time |
-| First `deploy.sh` run | | 9m36s, no failures. Slowest roles: create-instance 2m49s, proxy 1m48s, postgres 1m47s, monitoring 1m23s. |
-| Fresh build until DHIS2 answers | 25 to 45 minutes | About 12 to 15 minutes, adding up the measured parts (1) |
+| New VM, up to SSH | About 2 minutes | 21 to 27 s (create 4 to 7 s, boot 14 to 23 s), plus 1m43s to download the cloud image the first time. Cloud-init and the guest agent were done 58 s after start. |
+| First `deploy.sh` run | | 9m29s to 9m36s, no failures. Slowest roles: create-instance 2m49s, proxy 1m48s, postgres 1m47s, monitoring 1m23s. |
+| Fresh build until DHIS2 answers | 25 to 45 minutes | About 11 minutes: the create step (about 1 minute), then 9m41s from the toolkit checkout to DHIS2 answering |
 | Demo data | | 1.5 minutes: download 27 s, `dhis2-restoredb` 33 s, DHIS2 answering 24 s later |
 | Analytics tables | | 4m18s (131 tables) |
 | `deploy.sh` re-run | | 2m05s to 2m10s with one instance, and 2m20s to 3m01s with two, with changed=0 on every host |
 | Adding a second instance | 10 to 20 minutes | 5m21s |
-| Reset: snapshot without RAM | "About one DHIS2 start (minutes)" | Snapshot 1 s; DHIS2 answered 1m04s to 1m14s after the rollback started |
-| Reset: snapshot with RAM | "Seconds to a minute" | Snapshot 13 to 28 s; DHIS2 answered 10 to 12 s after the rollback started |
+| Reset: snapshot without RAM | "About one DHIS2 start (minutes)" | Snapshot 1 s; DHIS2 answered 56 s to 1m14s after the rollback started |
+| Reset: snapshot with RAM | "Seconds to a minute" | Snapshot 8 to 28 s; DHIS2 answered 7 to 12 s after the rollback started |
 | Reset: database baseline | "Grows with the database" | Save 5 to 11 s (1.8 GB); reset 4 to 6 s, DHIS2 answered after 36 to 37 s |
 | Linked clone of a template | "A few minutes" | Created in 3 s; DHIS2 answered 57 s after start |
 | Full copy of a stopped VM | Linked clone plus the disk copy | Copied in 49 s; DHIS2 answered 55 s after start |
@@ -55,7 +55,7 @@ After the follow-up run, the report counted 96 PASS, 2 FAIL, 4 WARN, 38 INFO and
 | Converting to a template | | 2 s |
 | Engine probe VM, unattended | | 3m25s, including its first boot |
 
-(1) The fresh build is: VM and first boot (about 1 to 2 minutes), toolkit checkout and Ansible install (not cleanly measured; see [below](#checks-that-were-wrong)), `deploy.sh` (9m36s), then DHIS2's first start (Tomcat reported 54 s).
+The toolkit checkout itself took 5 s. Upstream's `deploy.sh` installs Ansible itself, so that time is part of the `deploy.sh` run. DHIS2 answered 1 s after `deploy.sh` ended, and Tomcat reported a 53 s start-up.
 
 Memory and disk use:
 
@@ -67,7 +67,7 @@ Memory and disk use:
 
 | Question ([PLAN.md §1](../PLAN.md#1-summary)) | Answer |
 |---|---|
-| How long a fresh build and a clone take | See [Timings](#timings): about 15 minutes for a fresh build with demo data, and about a minute for a clone. |
+| How long a fresh build and a clone take | See [Timings](#timings): about 11 minutes for a fresh build, 12 with demo data, and about a minute for a clone. |
 | Whether the PostgreSQL access rule survives upstream re-runs | Yes, for both ways of opening the port: the DNAT block, and an extra port on upstream's LXD forward ([Database access](#database-access)). Each was intact after a `deploy.sh` run (changed=0). |
 | Whether clones re-identify cleanly | Yes, for all three kinds of clone. Each got a new SMBIOS UUID, machine ID and SSH host keys, its LXD forward moved to the new address, its containers ran, and `psql` worked. |
 | Whether tables created through the LAN role belong to DHIS2's user | Yes. Sessions act as `dhis`, and a table created by `integration` is owned by `dhis`. Connections without SSL are refused. |
@@ -78,17 +78,19 @@ Memory and disk use:
 
 ### Guest clock after a RAM rollback
 
-Right after a rollback with RAM, the clock was 10 to 11.5 s behind. A minute later it was 0.5 s off, because `systemd-timesyncd` had corrected it.
+Right after a rollback with RAM, the clock was 6 to 11.5 s behind. A minute later it was 0.5 s off, because `systemd-timesyncd` had corrected it.
 
-Proxmox can set the guest clock itself after such a rollback, through the guest agent (`agent: …,sync-time-on-resume=1`). This is off by default. In the follow-up run, turning it on made no difference: the clock was still 9.7 s behind.
+Proxmox can set the guest clock itself after such a rollback, through the guest agent (`agent: …,sync-time-on-resume=1`). This is off by default. In the first follow-up run, turning it on made no difference: the clock was still 9.7 s behind.
 
 The cause is in the guest. Proxmox sends the guest agent's `guest-set-time` command. The agent in Ubuntu 24.04 (QEMU 8.2) refuses that command unless `/sbin/hwclock` exists, and leaves the clock alone. Ubuntu ships `hwclock` in `util-linux-extra`, which the cloud image doesn't include. Newer QEMU agents set the time before calling `hwclock`, so this applies to Ubuntu 24.04's agent.
+
+**Confirmed fix:** in a fresh VM with `util-linux-extra` installed, the clock was 0.2 s from the host right after the rollback. `qm rollback` reported "synced guest clock via guest agent".
 
 **Change:**
 
 - Every VM gets `util-linux-extra` along with the guest agent, and `sync-time-on-resume=1` (Phase 2.1).
-- `dhis2-lab reset` checks the clock after a RAM rollback (Phase 3.1).
-- The kit now installs `util-linux-extra` in `create`, and `reset-test` checks for `hwclock` before the clock-sync test. A fresh `create`, `deploy` and `reset-test` would confirm the fix ([below](#confirming-the-clock-fix)). Phase 2's lab-cycle test (S2) checks it too.
+- `dhis2-lab reset` checks the clock after a RAM rollback, in case the sync fails (Phase 3.1).
+- Phase 2's lab-cycle test (S2) checks the clock after a RAM rollback.
 
 ### Database access
 
@@ -127,7 +129,7 @@ Everything the plan needs from the engine worked from this repository:
 ### Lessons from running the kit (for Phase 2)
 
 - **SSH rate limit.** Upstream's recommended `ufw limit 22/tcp` refuses a sixth new SSH connection within 30 seconds, which breaks host-side tools. The first-boot script lets the Proxmox host's address through ahead of it.
-- **Tomcat start.** After a fresh install, `deploy.sh` ends before DHIS2 answers, because upstream restarts Tomcat without waiting. Wait for the API before reporting success.
+- **Tomcat start.** Upstream restarts Tomcat without waiting for DHIS2. In Phase 0, DHIS2 answered within a second of `deploy.sh` ending, but nothing guarantees that, so wait for the API before reporting success.
 - **DNS.** The VM gets the host's DNS servers unless you set others. Check the gateway and DNS from the host before creating the VM, and again from inside it.
 - **Waiting for apt.** To tell whether apt is busy, look at the `apt-daily` services and at `apt`, `apt-get` and `dpkg` processes. The `unattended-upgrades` shutdown helper is always running, so it isn't a sign of activity.
 - **Linked clones on LVM-thin.** The clone's volume name doesn't show its base; `lvs` shows the origin.
@@ -143,7 +145,7 @@ Everything the plan needs from the engine worked from this repository:
 | Quick tunnel reaches the API, and login page through the tunnel | FAIL, FAIL | The new `trycloudflare.com` name was looked up before it existed, and the "no such name" answer was cached. The same tunnel returned the login page later in the run. | Reaches the tunnel through a Cloudflare edge address (`curl --resolve`), falling back to DNS, after cloudflared reports a registered connection | PASS after 10 s, and the login page returned 200 |
 | VM 8191 destroyed, VM 8192 destroyed | FAIL, "left behind: vmstorage:snippets/docker-108-user-data.yaml" | `pvesm list --vmid` listed an unrelated snippet file | Counts only disk images named for the VMID | PASS for VMs 8190 and 8195, "no volumes left" (the 8191 and 8192 rows remain from the first run) |
 | File resources found in the file store | WARN, 0 of 0 | The Sierra Leone database stores no file resources, so there was nothing to compare | Recorded as INFO, with the number of installed apps | Not run again (`seed`) |
-| Toolkit checked out and inventory written | PASS, 15m04s | About 15 minutes of this was a kit bug that waited for apt to go idle. That bug was fixed in `5277712`. | None needed; the time isn't representative | Not run again |
+| Toolkit checked out and inventory written | PASS, 15m04s | About 15 minutes of this was a kit bug that waited for apt to go idle. That bug was fixed in `5277712`. | None needed; the time isn't representative | 5 s in the fresh build on 23 December |
 
 ## Not tested yet
 
@@ -155,9 +157,10 @@ Everything the plan needs from the engine worked from this repository:
 | The engine's interactive wizard | `./phase0.sh engine-probe interactive` |
 | ZFS snapshots | Needs ZFS storage |
 | The main VM on DHCP | Covered by the Phase 2 test matrix (S10); the engine probe already used DHCP |
-| Proxmox's clock sync with `hwclock` installed | See [Confirming the clock fix](#confirming-the-clock-fix) |
 
-## Follow-up run
+## Follow-up runs
+
+### Corrected checks and the open questions
 
 On 23 December, `db-access`, `reset-test`, `tunnel-test` and `cleanup` ran again on the existing VM with kit `4fa102e`:
 
@@ -169,13 +172,11 @@ On 23 December, `db-access`, `reset-test`, `tunnel-test` and `cleanup` ran again
 
 The other results matched the first run, and `integration` still worked after a baseline reset.
 
-### Confirming the clock fix
+### The clock fix
 
-This builds a new VM with the updated kit and repeats the reset tests, in about 30 minutes:
+Later on 23 December, `create`, `deploy`, `reset-test` and `cleanup` built and removed a fresh VM with kit `d6829ab`:
 
-```bash
-./phase0.sh create && ./phase0.sh deploy && ./phase0.sh reset-test
-./phase0.sh cleanup && ./phase0.sh report
-```
-
-The row "guest clock right after the RAM rollback with sync-time-on-resume" should then be PASS, within 2 s of the host. The row for the rollback without clock sync stays a WARN, as expected.
+- **Clock sync:** with `hwclock` in the guest, the clock was 0.2 s from the host right after the RAM rollback, and `qm rollback` reported the sync. Without the sync it was 6.3 s behind, as expected.
+- **Fresh build:** about 11 minutes, measured cleanly for the first time. The toolkit step took 5 s, `deploy.sh` 9m29s, and DHIS2 answered 1 s later.
+- **Resets:** matched the earlier runs. The empty database's baseline was 44 MB: saving it took 3 s, and DHIS2 answered 32 s after the reset started.
+- **Teardown:** left nothing behind for VM 8190.

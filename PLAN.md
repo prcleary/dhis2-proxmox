@@ -88,7 +88,7 @@ Three pieces sit around it:
 
 **After Phase 0**
 
-- **Timings** are measured: a fresh build with demo data takes about 15 minutes, and a clone about a minute ([§5.2](#52-creating-environments), [§5.5](#55-resetting-to-a-known-state)).
+- **Timings** are measured: a fresh build with demo data takes about 12 minutes, and a clone about a minute ([§5.2](#52-creating-environments), [§5.5](#55-resetting-to-a-known-state)).
 - **Database access** goes through an extra port on upstream's LXD forward, which survives `deploy.sh` ([Phase 2](#phase-2-one-liner-mvp-with-the-testing-essentials-6-to-8-days)).
 - **The guest clock** is corrected by Proxmox after a RAM rollback, through `sync-time-on-resume`. This only works with `hwclock` in the VM, so every VM gets `util-linux-extra` ([§3.3](#33-proxmox-ve-93)).
 - **Restores and baseline resets** re-apply the `integration` role's setting, which is dropped with the database (Phases 2.3 and 3.2).
@@ -97,13 +97,13 @@ Three pieces sit around it:
 
 Phase 0 ran the appliance VM on PVE 9.3.1, and every exit criterion was met ([results](spike/RESULTS.md)):
 
-- **Speed.** A fresh build with demo data is ready in about 15 minutes, and a clone in about a minute.
+- **Speed.** A fresh build with demo data is ready in about 12 minutes, and a clone in about a minute.
 - **Database access.** The PostgreSQL access rule survives upstream re-runs, and tables created through the LAN database role are owned by DHIS2's own user.
 - **Clones.** Every kind of clone re-identifies cleanly, with a new SMBIOS UUID, machine ID and SSH host keys, and the LXD port forward moved to its new IP. The kinds tested were a full copy (as Proxmox's Clone makes it), a linked clone of a template and a full clone from a snapshot.
 - **Demo data.** The `.filestore` archive is a tar.gz of DHIS2's file store folder.
 - **External access.** `server_base_url` works without an FQDN, and LAN access by IP keeps working.
 
-A follow-up run settled how Phase 2.4 opens the database: an extra port on upstream's LXD forward also survives `deploy.sh`. It also found that Proxmox's clock sync after a RAM rollback needs `hwclock` in the VM.
+A follow-up run settled how Phase 2.4 opens the database: an extra port on upstream's LXD forward also survives `deploy.sh`. It also found that Proxmox's clock sync after a RAM rollback needs `hwclock` in the VM, and a second run confirmed that fix.
 
 ### Effort
 
@@ -165,7 +165,7 @@ A follow-up run settled how Phase 2.4 opens the database: an extra port on upstr
 - **Current release.** 9.3 came out on 25 Nov 2026 (Debian 13.8, kernel 7.0 and QEMU 11.1).
 - **Templates and clones.** Any VM can be converted to a template directly, with Convert to template in the web interface or `qm template`, and no backup is needed. You can also restore a backup to a new VM and convert that. `qm clone` from a template makes a linked clone by default, which needs LVM-thin, ZFS, Ceph RBD or qcow2 on file storage; elsewhere, clones are full copies. `--full` forces a full copy, `--snapname` clones from a snapshot, and `--name` and `--pool` set the name and pool.
 - **Snapshot support by storage.** LVM-thin, ZFS, Ceph RBD, Btrfs and qcow2 files on directory, NFS or SMB storage support snapshots. Raw files and thick LVM don't, although thick LVM can in 9.3 once volume-chain snapshots are turned on for it.
-- **Snapshots.** `qm snapshot --vmstate 1` includes RAM. `qm rollback --start` starts the VM after a rollback, and a snapshot with RAM resumes running. With `agent: enabled=1,sync-time-on-resume=1`, Proxmox then sets the guest clock through the guest agent. This is off by default, and without it Phase 0 saw the clock 10 to 11.5 s behind after a rollback. The guest agent in Ubuntu 24.04 (QEMU 8.2) refuses to set the clock unless `/sbin/hwclock` exists. Ubuntu ships that in `util-linux-extra`, which the cloud image lacks, so the VM needs that package as well.
+- **Snapshots.** `qm snapshot --vmstate 1` includes RAM. `qm rollback --start` starts the VM after a rollback, and a snapshot with RAM resumes running. With `agent: enabled=1,sync-time-on-resume=1`, Proxmox then sets the guest clock through the guest agent. This is off by default, and without it Phase 0 saw the clock 6 to 11.5 s behind after a rollback. The guest agent in Ubuntu 24.04 (QEMU 8.2) refuses to set the clock unless `/sbin/hwclock` exists. Ubuntu ships that in `util-linux-extra`, which the cloud image lacks, so the VM needs that package as well. With both in place, Phase 0 measured the clock 0.2 s from the host right after a rollback.
 - **Teardown.** `qm destroy --purge` also removes the VM from backup, replication and HA jobs. `--destroy-unreferenced-disks` removes stray disks carrying the VM's ID.
 - **Cloud-init upgrades.** `--ciupgrade` is on by default and upgrades packages on first boot. The script turns it off: upstream's playbook upgrades packages itself, and clones then start faster.
 - **No nested virtualisation.** LXD runs system containers on the VM's own kernel, so the VM doesn't need nested virtualisation.
@@ -295,7 +295,7 @@ flowchart LR
 
 | Way | Command | Time to ready (measured in Phase 0) | Use it for |
 |---|---|---|---|
-| Fresh build | The one-liner, or `dhis2-lab create` | About 12 to 15 minutes. Demo data adds about 1.5 minutes and analytics about 4.5 minutes. The first build also downloads the cloud image (about 2 minutes). | The first build of each version, and production |
+| Fresh build | The one-liner, or `dhis2-lab create` | About 11 minutes. Demo data adds about 1.5 minutes and analytics about 4.5 minutes. The first build also downloads the cloud image (about 2 minutes). | The first build of each version, and production |
 | Clone of a golden template | `dhis2-lab clone <template>` (linked where the storage allows, otherwise a full copy) | About a minute: a linked clone is created in seconds, and DHIS2 answers about a minute after it starts. A full copy adds the disk copy (49 s in Phase 0). | Everyday test environments |
 | Copy of an existing VM | `dhis2-lab clone <vmid> [--snapshot <name>]` (full copy) | About 2 minutes in Phase 0; depends on disk size | Reproducing a problem together with its data |
 
@@ -514,7 +514,7 @@ bash -c "$(curl -fsSL https://raw.githubusercontent.com/<you>/dhis2-proxmox/main
 2. **On the first run only**, you enter the lab defaults: bridge, VLAN, subnet, gateway, DNS, address pool, VMID range and SSH key. They're saved for later runs.
 3. You choose Default or Advanced. **Default asks nothing more.** It uses the next free IP and VMID, the Lab size, the latest DHIS2, Sierra Leone data, LAN database access and a baseline. To skip the demo data, choose Advanced or start the one-liner with `var_dhis2_seed=none`.
 4. The VM is created and boots in under a minute. On the first run, downloading the cloud image adds about 2 minutes.
-5. DHIS2 is built inside the VM, with progress streamed to your console. That takes about 15 minutes with the demo data, or 20 with analytics. It's safe to close the console, and `dhis2-lab watch <vmid>` picks up the progress again.
+5. DHIS2 is built inside the VM, with progress streamed to your console. That takes about 11 minutes with the demo data, or 16 with analytics. It's safe to close the console, and `dhis2-lab watch <vmid>` picks up the progress again.
 6. A summary appears ([§8.3](#83-summary-example)).
 
 ### 8.2 Advanced questions
@@ -785,7 +785,7 @@ If you work on this part-time, expect it to take proportionally longer. If fast 
 
 | Risk | Likelihood | Impact | Mitigation |
 |---|---|---|---|
-| Fresh builds are slow (downloads, the first DHIS2 start and data loading) | Low | Medium | Phase 0 measured about 15 minutes with demo data. Golden templates and clones (about a minute), snapshot resets and host-side caches make it faster still. |
+| Fresh builds are slow (downloads, the first DHIS2 start and data loading) | Low | Medium | Phase 0 measured about 12 minutes with demo data. Golden templates and clones (about a minute), snapshot resets and host-side caches make it faster still. |
 | Several lab VMs exhaust the host's RAM or disk | Medium | Medium | Size presets, autostart off, expiry and `prune`, thin disks and KSM. A Lab VM used about 4 GB of its 12 GB in Phase 0, so smaller sizes in Advanced suit hosts short of RAM. |
 | IP address conflicts | Medium | Medium | The allocator checks every guest config as well as ping and ARP, and you confirm the address. |
 | Some storage can't snapshot or make linked clones | Certain, on some of your storage | Medium | Detected for each VM. Resets use the database baseline, and clones are full copies. |

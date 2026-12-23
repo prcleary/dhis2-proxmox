@@ -65,7 +65,7 @@ Leave `DNS` empty to give the VMs this host's DNS servers. Preflight checks the 
 | Command | Task | What it does | Time on the test host |
 |---|---|---|---|
 | `create` | 0.1 | Downloads and verifies the Ubuntu 24.04 image, then creates the VM with q35, OVMF, host CPU, 4 vCPU, 12 GB and 80 GB, a static IP and `--ciupgrade 0`. It then installs the guest agent, plus `util-linux-extra` for `hwclock`, which the agent needs to set the guest clock. | 3 min (2 min of it downloading the image, which is cached afterwards) |
-| `deploy` | 0.1 | Enables ufw, checks out the toolkit tag and writes the inventory and memory settings. It then runs `deploy.sh` unmodified, records per-role timings and waits for DHIS2 to answer. | 12 to 15 min (`deploy.sh` itself took 9m36s) |
+| `deploy` | 0.1 | Enables ufw, checks out the toolkit tag and writes the inventory and memory settings. It then runs `deploy.sh` unmodified, records per-role timings and waits for DHIS2 to answer. | About 10 min (`deploy.sh` itself took 9m29s to 9m36s) |
 | `check` | 0.2 | Checks the login page, API, Glowroot and Munin from the LAN, and that PostgreSQL is closed by default | 1 min |
 | `redeploy` | 0.2 | Runs `deploy.sh` again to check idempotence | 2 to 3 min |
 | `db-access` | 0.3 | Opens PostgreSQL to the LAN for the `integration` role, then runs `psql` checks. It compares two ways of forwarding the port, and reruns `deploy.sh` with each to check access survives. | 6 to 8 min |
